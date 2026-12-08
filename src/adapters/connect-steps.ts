@@ -1,0 +1,50 @@
+import type { PacketEvent } from "./p2p-policy.ts";
+
+/**
+ * How far a new connection to the camera got, in milliseconds from the start of its connect. The packets that mark each step
+ * are the ones lab/classify.ts reads in more detail.
+ */
+export interface ConnectSteps {
+  /** Lookups sent to Eufy's P2P servers, about one round a second. */
+  lookups: number;
+  /** When a P2P server first answered at all, which proves this host can reach them. */
+  servers_answered_ms: number | null;
+  /** When a server first gave the camera's address. They have one only once the camera has woken and checked in. */
+  camera_found_ms: number | null;
+  /** When the relay first said both ends were in. */
+  relay_ready_ms: number | null;
+}
+
+const LOOKUPS: ReadonlySet<string> = new Set(["f120", "f126"]);
+const SERVER_ANSWER = "f121";
+const CAMERA_ADDRESS = "f140";
+const RELAY_READY = "f184";
+
+export function blankConnectSteps(): ConnectSteps {
+  return { lookups: 0, servers_answered_ms: null, camera_found_ms: null, relay_ready_ms: null };
+}
+
+/** Records what `packet`, seen `t` milliseconds into the connect, says about how far it has come. */
+export function noteConnectPacket(steps: ConnectSteps, packet: PacketEvent, t: number): void {
+  if (packet.direction === "out") {
+    if (LOOKUPS.has(packet.type)) steps.lookups += 1;
+    return;
+  }
+  if (packet.type === SERVER_ANSWER) steps.servers_answered_ms ??= t;
+  if (packet.type === CAMERA_ADDRESS) steps.camera_found_ms ??= t;
+  if (packet.type === RELAY_READY) steps.relay_ready_ms ??= t;
+}
+
+/** Where a connect that ran out of time got to, in a sentence that says whose side the trouble is on. */
+export function describeUnfinishedConnect(steps: ConnectSteps): string {
+  const at = (ms: number): string => `${(ms / 1000).toFixed(1)} s`;
+  if (steps.servers_answered_ms === null) {
+    if (steps.lookups === 0) return "It never got as far as asking Eufy's P2P servers where the camera is.";
+    return `None of Eufy's P2P servers answered its ${steps.lookups} lookups, so check this host's internet connection.`;
+  }
+  if (steps.camera_found_ms === null) {
+    return `Eufy's P2P servers answered from ${at(steps.servers_answered_ms)}, but never had the camera's address, which they get only once the camera has woken and checked in.`;
+  }
+  if (steps.relay_ready_ms === null) return `The camera checked in at ${at(steps.camera_found_ms)}, but the relay never got both ends in.`;
+  return `The camera checked in at ${at(steps.camera_found_ms)} and the relay was ready at ${at(steps.relay_ready_ms)}.`;
+}

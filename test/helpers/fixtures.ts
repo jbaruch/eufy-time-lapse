@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { promisify } from "node:util";
 import type { AuthChallenge, AuthInput, CameraAdapter, AuthState, CameraInfo, CleanupResult, LiveSession, LoginRenewal } from "../../src/adapters/adapter.ts";
+import type { ConnectSteps } from "../../src/adapters/connect-steps.ts";
 import { FRESHNESS_BASIS, TRAFFIC_BASIS } from "../../src/capture/acquire.ts";
 import { EXPOSURE_TIME_NOTE } from "../../src/stored-capture.ts";
 
@@ -122,6 +123,7 @@ export interface MockBehavior {
   /** What a return to a saved position does, by default answering "returned". */
   frameReset?: () => "ready" | "gone";
   trackingResume?: () => void;
+  connectSteps?: () => ConnectSteps | null;
 }
 
 export class MockAdapter implements CameraAdapter {
@@ -241,6 +243,10 @@ export class MockAdapter implements CameraAdapter {
   async teardown(): Promise<CleanupResult> {
     this.teardowns += 1;
     return this.behavior.teardown === undefined ? { status: "ok", detail: null } : await this.behavior.teardown();
+  }
+
+  connectSteps(): ConnectSteps | null {
+    return this.behavior.connectSteps?.() ?? null;
   }
 
   unexpectedConnectionCount(): number {

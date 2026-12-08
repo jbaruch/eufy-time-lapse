@@ -1,4 +1,5 @@
 import type { Readable } from "node:stream";
+import type { ConnectSteps } from "./connect-steps.ts";
 
 export type FailureReason =
   | "auth_required"
@@ -134,6 +135,11 @@ export interface CameraAdapter {
   resumeTracking(cameraKey: string): Promise<void>;
   /** Deletes a saved position, if it's still there. Rejects with CaptureFailure. */
   forgetPosition(cameraKey: string, positionId: number): Promise<void>;
+  /**
+   * How far the connect behind the open connection got, including one that's still running or just failed. A frame on a
+   * connection prepareFrame opened gets that connect's. Null before any connect, and once a teardown has started.
+   */
+  connectSteps(): ConnectSteps | null;
   /** Connections to the camera that opened outside an attempt. Each one wakes it. */
   unexpectedConnectionCount(): number;
   shutdown(): Promise<void>;

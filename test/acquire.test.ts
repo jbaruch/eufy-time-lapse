@@ -349,6 +349,44 @@ describe("acquireFrame", () => {
     assert.equal(adapter.teardowns, 1);
   });
 
+  describe("keeping how far the connect got, which a teardown forgets", () => {
+    const STEPS = { lookups: 45, servers_answered_ms: 1012, camera_found_ms: null, relay_ready_ms: null };
+
+    /** An adapter that knows the steps only until its teardown, as the real one does. */
+    function forgetting(open: MockBehavior["open"]): MockBehavior {
+      let tornDown = false;
+      return {
+        ...(open === undefined ? {} : { open }),
+        connectSteps: () => (tornDown ? null : STEPS),
+        teardown: async () => {
+          tornDown = true;
+          return { status: "ok", detail: null };
+        },
+      };
+    }
+
+    it("on a connect that failed", async () => {
+      const { result } = attempt(
+        forgetting(async () => {
+          throw new CaptureFailure("camera_unreachable", "connect", "no route");
+        }),
+      );
+      assert.deepEqual((await result).connect_steps, STEPS);
+    });
+
+    it("on a frame", async () => {
+      const { result } = attempt(forgetting(async () => liveSession(h265)));
+      const record = await result;
+      assert.equal(record.status, "captured");
+      assert.deepEqual(record.connect_steps, STEPS);
+    });
+
+    it("as nothing when the adapter has none", async () => {
+      const { result } = attempt({ open: async () => liveSession(h265) });
+      assert.equal((await result).connect_steps, null);
+    });
+  });
+
   it("propagates a teardown that rejects, because that's a bug rather than a fault it understands", async () => {
     const { result } = attempt({
       open: async () => liveSession(h265),
