@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { createMegaClient, MegaAdapter } from "../src/adapters/mega.ts";
-import { CELLULAR_POLICY, SDK_POLICY, setConnectPolicy, setPacketListener } from "../src/adapters/p2p-policy.ts";
+import { CELLULAR_POLICY, SDK_POLICY, addPacketListener, setConnectPolicy } from "../src/adapters/p2p-policy.ts";
 import type { ConnectPolicy, PacketEvent } from "../src/adapters/p2p-policy.ts";
 import { acquireFrame } from "../src/capture/acquire.ts";
 import { loadConfig } from "../src/config.ts";
@@ -52,7 +52,7 @@ async function main(): Promise<void> {
     events?.write(`${JSON.stringify({ t: Date.now() - startedAt, ...line })}\n`);
   }
 
-  setPacketListener((packet: PacketEvent) => {
+  addPacketListener((packet: PacketEvent) => {
     notePacket(marks, packet, Date.now() - startedAt);
     const entry = traceEntry(packet);
     if (entry !== null) record({ ...entry });
