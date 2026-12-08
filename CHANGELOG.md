@@ -4,6 +4,7 @@
 
 - Each try now keeps how far its connect got: when Eufy's P2P servers first answered, when they had the camera's address, and when the relay was ready. A connect that runs out of time says which of those it never reached, in the log and in a failed reset's event, and every attempt row keeps the steps in `connect_steps`. On 2026-12-08 a third of the slots missed, and only a debug probe could show the camera was taking 90 seconds to wake. Now the missed slots say so themselves.
 - Alerts when the camera stops checking in for live connections: of the last six slots whose connects reached Eufy's servers, two got no further. On 2026-12-08 that would have fired at 10:50, ten minutes in, instead of the 11:52 "3 slots in a row", which then called a recovery at 11:56 that wasn't one. The alert says whether Eufy's cloud still hears from the camera, and holds until six slots in a row are clean, counting only slots that reached Eufy's servers, so this host's own outage can't end it.
+- Two processes opening a new state database at once, such as the service's first start and a command run beside it, no longer fail one of them about one time in five. SQLite answers one of their switches to WAL busy without waiting, and that answer is now tried again for up to 5 seconds.
 
 ## 0.1.1 — 2026-11-22
 
