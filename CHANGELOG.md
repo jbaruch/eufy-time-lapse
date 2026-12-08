@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Each try now keeps how far its connect got: when Eufy's P2P servers first answered, when they had the camera's address, and when the relay was ready. A connect that runs out of time says which of those it never reached, in the log and in a failed reset's event, and every attempt row keeps the steps in `connect_steps`. On 2026-12-08 a third of the slots missed, and only a debug probe could show the camera was taking 90 seconds to wake. Now the missed slots say so themselves.
+
 ## 0.1.1 — 2026-11-22
 
 - Turns AI tracking back on over the frame's own connection, before closing it, instead of connecting again afterwards. That's one camera wake per slot instead of two, and it avoids the reconnect the camera sometimes dropped, which left tracking off until the next try between slots.
