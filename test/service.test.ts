@@ -72,7 +72,7 @@ describe("CaptureService", () => {
     restart: () => { service: CaptureService; state: State };
   }
 
-  async function harness(options: { compareFrames?: (reference: string, frame: string) => Promise<FrameComparison>; onStuck?: (error: Error) => void; sleep?: () => Promise<void>; open?: (signal: AbortSignal) => Promise<LiveSession>; teardown?: MockBehavior["teardown"]; authFailure?: MockBehavior["authFailure"]; shutdownFailure?: MockBehavior["shutdownFailure"]; camera?: CameraInfo; auth?: AuthState[]; config?: ServiceConfig; startMs?: number } = {}): Promise<Harness> {
+  async function harness(options: { compareFrames?: (reference: string, frame: string) => Promise<FrameComparison>; onStuck?: (error: Error) => void; sleep?: () => Promise<void>; open?: (signal: AbortSignal) => Promise<LiveSession>; teardown?: MockBehavior["teardown"]; authFailure?: MockBehavior["authFailure"]; shutdownFailure?: MockBehavior["shutdownFailure"]; connectSteps?: MockBehavior["connectSteps"]; camera?: CameraInfo; auth?: AuthState[]; config?: ServiceConfig; startMs?: number } = {}): Promise<Harness> {
     run += 1;
     const dataDir = join(root.path, `data-${run}`);
     await mkdir(dataDir, { recursive: true });
@@ -81,7 +81,7 @@ describe("CaptureService", () => {
     const disk = { mb: 50_000 };
     const notices: string[] = [];
     const delivery: { ok: boolean; hang?: Promise<void> } = { ok: true };
-    const adapter = new MockAdapter({ open: options.open ?? fresh, camera: options.camera ?? reading(80), ...(options.teardown ? { teardown: options.teardown } : {}), ...(options.authFailure ? { authFailure: options.authFailure } : {}), ...(options.shutdownFailure ? { shutdownFailure: options.shutdownFailure } : {}), ...(options.auth ? { auth: options.auth } : {}) });
+    const adapter = new MockAdapter({ open: options.open ?? fresh, camera: options.camera ?? reading(80), ...(options.teardown ? { teardown: options.teardown } : {}), ...(options.authFailure ? { authFailure: options.authFailure } : {}), ...(options.shutdownFailure ? { shutdownFailure: options.shutdownFailure } : {}), ...(options.connectSteps ? { connectSteps: options.connectSteps } : {}), ...(options.auth ? { auth: options.auth } : {}) });
     const created = { count: 0 };
     const build = (state: State): CaptureService =>
       new CaptureService({
@@ -1594,6 +1594,22 @@ describe("CaptureService", () => {
       h.state.close();
     });
 
+    it("keeps how far each try's connect got with a missed slot, so the miss explains itself", async () => {
+      const steps = { lookups: 45, servers_answered_ms: 1012, camera_found_ms: null, relay_ready_ms: null };
+      const h = await harness({
+        open: async () => {
+          throw new CaptureFailure("camera_unreachable", "connect", "No P2P connection to the camera before the attempt deadline.");
+        },
+        connectSteps: () => steps,
+      });
+      await runAt(h, [0]);
+      assert.equal(h.state.getSlot(SLOT_0800)?.state, "missed");
+      const attempts = h.state.attemptsSince("2000-01-01");
+      assert.ok(attempts.length > 0);
+      for (const attempt of attempts) assert.deepEqual(JSON.parse(attempt.connect_steps ?? "null"), steps);
+      h.state.close();
+    });
+
     it("leaves no raw video behind when a retry's frame is the one kept", async () => {
       const script = [hangUp, fresh];
       const h = await harness({ open: async () => (script.shift() as () => Promise<LiveSession>)() });
@@ -1714,7 +1730,7 @@ describe("CaptureService", () => {
     it("charges an interrupted capture its full reservation, so a restart can't reset the budget", async () => {
       const h = await harness();
       await h.service.reconcile();
-      h.state.insertAttempt({ attempt_id: "reservation-x", slot_id: SLOT_0800, started_at: new Date(AT_0800).toISOString(), status: "running", reason: null, phase: null, connection_path: null, connect_ms: null, session_ms: null, reserved_ms: 140_000, video_bytes: 0, audio_bytes: 0, cleanup_status: null, stream_stop: null, width: null, height: null, budget_day: "2026-07-01", budget_month: "2026-07" });
+      h.state.insertAttempt({ attempt_id: "reservation-x", slot_id: SLOT_0800, started_at: new Date(AT_0800).toISOString(), status: "running", reason: null, phase: null, connection_path: null, connect_ms: null, session_ms: null, reserved_ms: 140_000, video_bytes: 0, audio_bytes: 0, cleanup_status: null, stream_stop: null, width: null, height: null, budget_day: "2026-07-01", budget_month: "2026-07", connect_steps: null });
       h.state.close();
       const { state } = h.restart();
       assert.equal(state.sessionUsedMs("2026-07-01"), 140_000);
@@ -1984,7 +2000,7 @@ describe("CaptureService", () => {
 
     it("swaps a reservation for its tries in one step", () => {
       const state = new State(join(root.path, "settle.sqlite"));
-      const row = (attempt_id: string, session_ms: number | null): AttemptRow => ({ attempt_id, slot_id: "slot", started_at: "2026-07-01T13:00:00.000Z", status: session_ms === null ? "running" : "captured", reason: null, phase: null, connection_path: null, connect_ms: null, session_ms, reserved_ms: 120_000, video_bytes: 0, audio_bytes: 0, cleanup_status: null, stream_stop: null, width: null, height: null, budget_day: "2026-07-01", budget_month: "2026-07" });
+      const row = (attempt_id: string, session_ms: number | null): AttemptRow => ({ attempt_id, slot_id: "slot", started_at: "2026-07-01T13:00:00.000Z", status: session_ms === null ? "running" : "captured", reason: null, phase: null, connection_path: null, connect_ms: null, session_ms, reserved_ms: 120_000, video_bytes: 0, audio_bytes: 0, cleanup_status: null, stream_stop: null, width: null, height: null, budget_day: "2026-07-01", budget_month: "2026-07", connect_steps: null });
       state.insertAttempt(row("reservation", null));
       assert.equal(state.sessionUsedMs("2026-07-01"), 120_000);
       state.settleReservation("reservation", [row("first", 9_000), row("first-retry-1", 10_000)]);
@@ -2343,7 +2359,7 @@ describe("CaptureService", () => {
       const h = await harness();
       h.state.materialize([{ scheduledAt: new Date(AT_0800), localDate: "2026-07-01", localTime: "08:00", localMinutes: 480, nonexistent: false }], "construction/site-overview", "revision");
       h.state.setSlot(SLOT_0800, "running", { everyMinutes: 5 });
-      const reservation = { attempt_id: "reservation-x", slot_id: SLOT_0800, started_at: new Date(AT_0800).toISOString(), status: "running", reason: null, phase: null, connection_path: null, connect_ms: null, session_ms: null, reserved_ms: 120_000, video_bytes: 0, audio_bytes: 0, cleanup_status: null, stream_stop: null, width: null, height: null, budget_day: "2026-07-01", budget_month: "2026-07" };
+      const reservation = { attempt_id: "reservation-x", slot_id: SLOT_0800, started_at: new Date(AT_0800).toISOString(), status: "running", reason: null, phase: null, connection_path: null, connect_ms: null, session_ms: null, reserved_ms: 120_000, video_bytes: 0, audio_bytes: 0, cleanup_status: null, stream_stop: null, width: null, height: null, budget_day: "2026-07-01", budget_month: "2026-07", connect_steps: null };
       h.state.insertAttempt(reservation);
       h.state.insertAttempt({ ...reservation, attempt_id: "reservation-manual", slot_id: null });
       await h.service.reconcile();
@@ -3108,7 +3124,7 @@ describe("CaptureService", () => {
       const h = await harness();
       await runAt(h, [0]);
       await h.service.captureManual(h.signal);
-      const base = { slot_id: SLOT_0800, started_at: new Date(AT_0800).toISOString(), status: "failed", reason: "unknown_after_crash", phase: null, connection_path: null, connect_ms: null, session_ms: null, reserved_ms: 120_000, video_bytes: 0, audio_bytes: 0, cleanup_status: "unknown_after_crash", stream_stop: null, width: null, height: null, budget_day: "2026-07-01", budget_month: "2026-07" };
+      const base = { slot_id: SLOT_0800, started_at: new Date(AT_0800).toISOString(), status: "failed", reason: "unknown_after_crash", phase: null, connection_path: null, connect_ms: null, session_ms: null, reserved_ms: 120_000, video_bytes: 0, audio_bytes: 0, cleanup_status: "unknown_after_crash", stream_stop: null, width: null, height: null, budget_day: "2026-07-01", budget_month: "2026-07", connect_steps: null };
       h.state.insertAttempt({ ...base, attempt_id: "reservation-closed" });
       h.state.insertAttempt({ ...base, attempt_id: "manual-failed", slot_id: null });
       const { reliability_24h: reliability } = buildStatus(h.state, DEFAULT_SERVICE_CONFIG, new Date(AT_0800 + 5 * MINUTE), 50_000, "test");
@@ -3354,7 +3370,7 @@ describe("CaptureService", () => {
 
     it("judges only scheduled slots, so a manual capture can't move it", () => {
       const state = new State(join(root.path, "first-tries.sqlite"));
-      const row = (attempt_id: string, slot_id: string | null): AttemptRow => ({ attempt_id, slot_id, started_at: "2026-07-01T13:00:00.000Z", status: "failed", reason: null, phase: null, connection_path: null, connect_ms: null, session_ms: 1, reserved_ms: 1, video_bytes: 0, audio_bytes: 0, cleanup_status: null, stream_stop: null, width: null, height: null, budget_day: "2026-07-01", budget_month: "2026-07" });
+      const row = (attempt_id: string, slot_id: string | null): AttemptRow => ({ attempt_id, slot_id, started_at: "2026-07-01T13:00:00.000Z", status: "failed", reason: null, phase: null, connection_path: null, connect_ms: null, session_ms: 1, reserved_ms: 1, video_bytes: 0, audio_bytes: 0, cleanup_status: null, stream_stop: null, width: null, height: null, budget_day: "2026-07-01", budget_month: "2026-07", connect_steps: null });
       state.insertAttempt(row("slot-try", "slot"));
       state.insertAttempt(row("slot-try-retry-1", "slot"));
       state.insertAttempt(row("manual-try", null));
@@ -3389,7 +3405,7 @@ describe("CaptureService", () => {
       await runAt(h, [0]);
       assert.equal(h.adapter.opens, 1);
       // The test clock is frozen during a capture, so the time it took has to be charged by hand.
-      h.state.insertAttempt({ attempt_id: "earlier", slot_id: SLOT_0800, started_at: new Date(AT_0800).toISOString(), status: "captured", reason: null, phase: null, connection_path: "relay", connect_ms: 1, session_ms: 1000, reserved_ms: 1000, video_bytes: 0, audio_bytes: 0, cleanup_status: "ok", stream_stop: "target_reached", width: 1, height: 1, budget_day: "2026-07-01", budget_month: "2026-07" });
+      h.state.insertAttempt({ attempt_id: "earlier", slot_id: SLOT_0800, started_at: new Date(AT_0800).toISOString(), status: "captured", reason: null, phase: null, connection_path: "relay", connect_ms: 1, session_ms: 1000, reserved_ms: 1000, video_bytes: 0, audio_bytes: 0, cleanup_status: "ok", stream_stop: "target_reached", width: 1, height: 1, budget_day: "2026-07-01", budget_month: "2026-07", connect_steps: null });
       await runAt(h, [5]);
       assert.equal(h.adapter.opens, 1, "the next slot's reservation no longer fits");
       assert.equal(h.state.getSlot("construction/site-overview/2026-07-01T13:05:00.000Z")?.reason, "session_budget");

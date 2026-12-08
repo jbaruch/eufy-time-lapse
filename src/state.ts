@@ -94,6 +94,7 @@ const MIGRATIONS: readonly string[] = [
   ALTER TABLE framing_checks ADD COLUMN offset_dx INTEGER;
   ALTER TABLE framing_checks ADD COLUMN offset_dy INTEGER;
   `,
+  `ALTER TABLE attempts ADD COLUMN connect_steps TEXT;`,
 ];
 
 export type SlotState = "pending" | "running" | "captured" | "captured_degraded" | "missed" | "skipped_policy";
@@ -130,6 +131,8 @@ export interface AttemptRow {
   height: number | null;
   budget_day: string;
   budget_month: string;
+  /** JSON of the attempt record's connect_steps. Null when it had none, and on rows from before they were kept. */
+  connect_steps: string | null;
 }
 
 export interface CaptureRow {
@@ -376,9 +379,9 @@ export class State {
   insertAttempt(row: AttemptRow): void {
     this.db
       .prepare(`
-        INSERT OR REPLACE INTO attempts (attempt_id, slot_id, started_at, status, reason, phase, connection_path, connect_ms, session_ms, reserved_ms, video_bytes, audio_bytes, cleanup_status, stream_stop, width, height, budget_day, budget_month)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(row.attempt_id, row.slot_id, row.started_at, row.status, row.reason, row.phase, row.connection_path, row.connect_ms, row.session_ms, row.reserved_ms, row.video_bytes, row.audio_bytes, row.cleanup_status, row.stream_stop, row.width, row.height, row.budget_day, row.budget_month);
+        INSERT OR REPLACE INTO attempts (attempt_id, slot_id, started_at, status, reason, phase, connection_path, connect_ms, session_ms, reserved_ms, video_bytes, audio_bytes, cleanup_status, stream_stop, width, height, budget_day, budget_month, connect_steps)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(row.attempt_id, row.slot_id, row.started_at, row.status, row.reason, row.phase, row.connection_path, row.connect_ms, row.session_ms, row.reserved_ms, row.video_bytes, row.audio_bytes, row.cleanup_status, row.stream_stop, row.width, row.height, row.budget_day, row.budget_month, row.connect_steps);
   }
 
   deleteAttempt(attemptId: string): void {

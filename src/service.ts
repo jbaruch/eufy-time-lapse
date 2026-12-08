@@ -378,7 +378,7 @@ export class CaptureService {
     const rows = tries.map((attemptId): AttemptRow => {
       const record = known.get(attemptId);
       if (record !== undefined) return this.attemptRow(record, slot.slot_id, budgetDay);
-      return { attempt_id: attemptId, slot_id: slot.slot_id, started_at: slot.scheduled_at_utc, status: "failed", reason: "unknown_after_crash", phase: null, connection_path: null, connect_ms: null, session_ms: null, reserved_ms: (acquire + cleanup) * 1000, video_bytes: 0, audio_bytes: 0, cleanup_status: "unknown_after_crash", stream_stop: null, width: null, height: null, budget_day: budgetDay, budget_month: budgetDay.slice(0, 7) };
+      return { attempt_id: attemptId, slot_id: slot.slot_id, started_at: slot.scheduled_at_utc, status: "failed", reason: "unknown_after_crash", phase: null, connection_path: null, connect_ms: null, session_ms: null, reserved_ms: (acquire + cleanup) * 1000, video_bytes: 0, audio_bytes: 0, cleanup_status: "unknown_after_crash", stream_stop: null, width: null, height: null, budget_day: budgetDay, budget_month: budgetDay.slice(0, 7), connect_steps: null };
     });
     this.state.settleReservation(`reservation-${workKeyFor(slot)}`, rows);
   }
@@ -775,6 +775,7 @@ export class CaptureService {
       height: null,
       budget_day: local.date,
       budget_month: local.date.slice(0, 7),
+      connect_steps: null,
     });
 
     const slotDir = join(this.options.dataDir, "work", workKey);
@@ -912,6 +913,7 @@ export class CaptureService {
       height: record.frame?.height ?? null,
       budget_day: localDate,
       budget_month: localDate.slice(0, 7),
+      connect_steps: record.connect_steps === null ? null : JSON.stringify(record.connect_steps),
     };
   }
 
@@ -1244,6 +1246,7 @@ export class CaptureService {
       height: null,
       budget_day: local.date,
       budget_month: local.date.slice(0, 7),
+      connect_steps: null,
     });
     const giveBackIfNoTryBegan = (error: unknown): never => {
       if (error instanceof CameraLockHeldError) this.state.deleteAttempt(reservationId);
