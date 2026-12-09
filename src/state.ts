@@ -529,6 +529,26 @@ export class State {
     return this.all<AttemptRow>("SELECT * FROM attempts WHERE slot_id IS NOT NULL AND attempt_id NOT LIKE '%-retry-%' AND attempt_id NOT LIKE 'reservation-%' AND status != 'running' ORDER BY started_at DESC LIMIT ?", limit);
   }
 
+  /**
+   * The newest scheduled slots whose tries heard from Eufy's P2P servers, newest first, each with whether any of those tries got
+   * no further: no camera address and no ready relay, since the relay can be ready without the address. A try that never heard
+   * from the servers says nothing about the camera either way, as during this host's own outage, and neither does one from
+   * before connect steps were kept, so a slot made only of those isn't counted at all.
+   */
+  recentCameraStalls(limit: number): Array<{ slot_id: string; stalled: boolean }> {
+    const answered = "json_extract(a.connect_steps, '$.servers_answered_ms') IS NOT NULL";
+    const found = "json_extract(a.connect_steps, '$.camera_found_ms') IS NOT NULL";
+    const ready = "json_extract(a.connect_steps, '$.relay_ready_ms') IS NOT NULL";
+    const rows = this.all<{ slot_id: string; stalled: number }>(
+      `SELECT a.slot_id, MAX(${answered} AND NOT ${found} AND NOT ${ready}) AS stalled
+       FROM attempts a JOIN slots s ON s.slot_id = a.slot_id
+       WHERE a.attempt_id NOT LIKE 'reservation-%' AND a.status != 'running' AND (${answered} OR ${found} OR ${ready})
+       GROUP BY a.slot_id ORDER BY s.scheduled_at_utc DESC LIMIT ?`,
+      limit,
+    );
+    return rows.map((row) => ({ slot_id: row.slot_id, stalled: row.stalled === 1 }));
+  }
+
   /** Scheduled slots whose time has come, newest first. Grid slots a battery tier passed over don't count as outcomes here. */
   recentOutcomes(limit: number): SlotRow[] {
     return this.all<SlotRow>("SELECT * FROM slots WHERE state IN ('captured', 'captured_degraded', 'missed') ORDER BY scheduled_at_utc DESC LIMIT ?", limit);

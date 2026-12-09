@@ -8,6 +8,7 @@ import { after, before, describe, it } from "node:test";
 import { promisify } from "node:util";
 import { CaptureFailure } from "../src/adapters/adapter.ts";
 import type { AuthState, CameraInfo, LiveSession } from "../src/adapters/adapter.ts";
+import type { ConnectSteps } from "../src/adapters/connect-steps.ts";
 import { DEFAULT_SERVICE_CONFIG } from "../src/service-config.ts";
 import type { ServiceConfig } from "../src/service-config.ts";
 import { CameraLockHeldError, withCameraLock } from "../src/lock.ts";
@@ -1643,6 +1644,119 @@ describe("CaptureService", () => {
       await runAt(h, [20]);
       assert.equal(h.notices.filter((notice) => notice.includes("recovered")).length, 1);
       h.state.close();
+    });
+
+    describe("when the camera stops checking in for live connections", () => {
+      const STALLED: ConnectSteps = { lookups: 45, servers_answered_ms: 1012, camera_found_ms: null, relay_ready_ms: null };
+      const FOUND: ConnectSteps = { lookups: 9, servers_answered_ms: 900, camera_found_ms: 8_500, relay_ready_ms: 10_600 };
+      const UNANSWERED: ConnectSteps = { lookups: 45, servers_answered_ms: null, camera_found_ms: null, relay_ready_ms: null };
+      const unreachable = async (): Promise<LiveSession> => {
+        throw new CaptureFailure("camera_unreachable", "connect", "No P2P connection to the camera before the attempt deadline.");
+      };
+
+      /** A camera whose connects stall at checking in while `stalled` says so, and work otherwise, as on 2026-12-08. */
+      async function checkingIn(options: { camera?: CameraInfo; steps?: ConnectSteps; config?: ServiceConfig } = {}): Promise<{ h: Harness; stall: (on: boolean) => void }> {
+        let stalled = false;
+        const h = await harness({
+          open: async () => (stalled ? await unreachable() : await fresh()),
+          connectSteps: () => (stalled ? (options.steps ?? STALLED) : FOUND),
+          ...(options.camera ? { camera: options.camera } : {}),
+          ...(options.config ? { config: options.config } : {}),
+        });
+        return { h, stall: (on) => (stalled = on) };
+      }
+      const problems = (h: Harness): string[] => h.notices.filter((notice) => notice.includes("isn't checking in") && !notice.includes("recovered"));
+      const recoveries = (h: Harness): string[] => h.notices.filter((notice) => notice.includes("recovered: the camera isn't checking in"));
+
+      it("says so at the second such slot, with what it means", async () => {
+        const { h, stall } = await checkingIn();
+        stall(true);
+        await runAt(h, [0]);
+        assert.deepEqual(problems(h), [], "one slot isn't a pattern");
+        stall(false);
+        await runAt(h, [5]);
+        stall(true);
+        await runAt(h, [10]);
+        assert.deepEqual(problems(h), [
+          "Time-lapse problem: the camera isn't checking in for live connections: in 2 of the last 3 slots whose connects reached Eufy's P2P servers, the servers never had its address, so those connects ran out of time. Eufy's cloud heard from it 10 minutes ago, so it's on and online, and only live connections fail.",
+        ]);
+        h.state.close();
+      });
+
+      it("holds through the frames that slip through, and calls it over only after six clean slots", async () => {
+        const { h, stall } = await checkingIn();
+        for (const [minute, stalled] of [[0, true], [5, false], [10, true], [15, false], [20, false], [25, false], [30, false], [35, false]] as const) {
+          stall(stalled);
+          await runAt(h, [minute]);
+        }
+        assert.equal(problems(h).length, 1, "one message, not one a slot");
+        assert.deepEqual(recoveries(h), [], "a frame that gets through isn't a recovery");
+        await runAt(h, [40]);
+        assert.equal(recoveries(h).length, 1);
+        h.state.close();
+      });
+
+      it("keeps reminding while one slot in six still stalls, since that's the same trouble", async () => {
+        const { h, stall } = await checkingIn({ config: serviceConfig({ alerts: { ...DEFAULT_SERVICE_CONFIG.alerts, reminder_hours: 0.5 } }) });
+        for (let minute = 0; minute <= 40; minute += 5) {
+          stall(minute === 0 || minute === 5 || minute === 30);
+          await runAt(h, [minute]);
+        }
+        assert.equal(problems(h).length, 2, h.notices.join("; "));
+        assert.match(problems(h)[1] ?? "", /^Time-lapse problem continues since .*: the camera isn't checking in for live connections: in 1 of the last 6 slots/);
+        assert.deepEqual(recoveries(h), []);
+        h.state.close();
+      });
+
+      it("says to check power and signal first when Eufy's cloud hasn't heard from it either", async () => {
+        const { h, stall } = await checkingIn({ camera: reading(80, new Date(AT_0800 - 60 * MINUTE).toISOString()) });
+        stall(true);
+        await runAt(h, [0, 5]);
+        assert.match(problems(h)[0] ?? "", /Eufy's cloud last heard from it 65 minutes ago, so check its power and signal first\./);
+        h.state.close();
+      });
+
+      it("still says when Eufy's cloud last heard from it when the newest cloud read failed", async () => {
+        const { h, stall } = await checkingIn({ camera: reading(80, new Date(AT_0800 - 60 * MINUTE).toISOString()) });
+        stall(true);
+        await runAt(h, [0]);
+        h.adapter.setDiscoverFailure(() => new CaptureFailure("camera_unreachable", "discovery", "Eufy's cloud can't be reached"));
+        await runAt(h, [5]);
+        assert.match(problems(h)[0] ?? "", /Eufy's cloud last heard from it 65 minutes ago, so check its power and signal first\./);
+        h.state.close();
+      });
+
+      it("leaves out connects whose relay got ready, even when the camera's address never came", async () => {
+        const { h, stall } = await checkingIn({ steps: { lookups: 30, servers_answered_ms: 1012, camera_found_ms: null, relay_ready_ms: 26_400 } });
+        stall(true);
+        await runAt(h, [0, 5, 10]);
+        assert.deepEqual(problems(h), []);
+        h.state.close();
+      });
+
+      it("doesn't call it over while this host can't reach Eufy's servers, since that says nothing about the camera", async () => {
+        let steps = STALLED;
+        const h = await harness({ open: async () => (steps === FOUND ? await fresh() : await unreachable()), connectSteps: () => steps });
+        await runAt(h, [0, 5]);
+        assert.equal(problems(h).length, 1);
+        steps = UNANSWERED;
+        await runAt(h, [10, 15, 20, 25, 30, 35]);
+        assert.deepEqual(recoveries(h), [], "six slots that never reached Eufy aren't six clean ones");
+        steps = FOUND;
+        await runAt(h, [40, 45, 50, 55, 60]);
+        assert.deepEqual(recoveries(h), [], "the two stalls are still among the last six slots that reached Eufy");
+        await runAt(h, [65]);
+        assert.equal(recoveries(h).length, 1);
+        h.state.close();
+      });
+
+      it("leaves out connects that never heard from Eufy's servers, which is this host's trouble, not the camera's", async () => {
+        const { h, stall } = await checkingIn({ steps: UNANSWERED });
+        stall(true);
+        await runAt(h, [0, 5, 10]);
+        assert.deepEqual(problems(h), []);
+        h.state.close();
+      });
     });
 
     it("skips rather than fights when another process holds the camera", async () => {

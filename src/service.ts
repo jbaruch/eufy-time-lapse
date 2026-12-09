@@ -36,6 +36,14 @@ const RENEW_LOGIN_WITHIN_MS = 7 * 24 * 60 * 60 * 1000;
 /** Each try that Eufy challenges sends the account an email. */
 const RENEW_LOGIN_EVERY_MS = 24 * 60 * 60 * 1000;
 const SPOOL_TMP_KEEP_DAYS = 1;
+/**
+ * The camera not checking in: slots looked at, and how many of them raise the alert. On 2026-12-08 two of every three to
+ * six slots showed it, from the first one on, so two in six raises it at the second.
+ */
+const CHECK_IN_WINDOW_SLOTS = 6;
+const CHECK_IN_ALERT_SLOTS = 2;
+/** The camera reports to Eufy's cloud every few minutes while it's on and has signal, live connections or not. */
+const CLOUD_QUIET_MINUTES = 15;
 /** Everything that says what a frame is. When a row was written, and its archive state, don't. */
 const CAPTURE_ROW_IDENTITY = ["slot_id", "kind", "local_date", "frame_received_at", "width", "height", "jpeg_bytes", "sha256", "quality_status", "relative_dir"] as const;
 const ARCHIVE_DISABLED = "not_configured";
@@ -1194,7 +1202,39 @@ export class CaptureService {
     const recent = this.state.recentOutcomes(limit);
     const failing = recent.length >= limit && recent.every((slot) => slot.state === "missed");
     await this.syncFirstTryAlert();
+    await this.syncCheckInAlert();
     await this.alerts.set("consecutive_failures", failing, `${limit} scheduled slots in a row got no frame (latest: ${recent[0]?.reason ?? "unknown"})`);
+  }
+
+  /**
+   * On 2026-12-08 the camera kept reporting to Eufy's cloud but was slow, then unable, to check in with the P2P servers, and a
+   * third of the slots missed. Its misses alternated with frames, so the consecutive-miss alert came late and called a
+   * recovery that wasn't one. This one waits for a few slots with that shape, and holds until a whole window is clean.
+   */
+  private async syncCheckInAlert(): Promise<void> {
+    const recent = this.state.recentCameraStalls(CHECK_IN_WINDOW_SLOTS);
+    const stalled = recent.filter((slot) => slot.stalled).length;
+    if (stalled === 0) {
+      await this.alerts.clear("camera_not_checking_in");
+      return;
+    }
+    // Between the two, none is started, and one already going carries on, since only raising it sends its reminders.
+    const going = this.state.getAlert("camera_not_checking_in");
+    if (stalled < CHECK_IN_ALERT_SLOTS && (going === undefined || going.recovery_owed_since !== null)) return;
+    // A failed cloud read leaves the newest row without a time, and the last one with a time still says when it was heard.
+    const observedAt = this.state.latestBattery()?.observed_at ?? this.state.lastKnownBattery()?.observed_at ?? null;
+    let heard = "";
+    if (observedAt !== null) {
+      const minutes = Math.max(0, Math.round((this.now().getTime() - Date.parse(observedAt)) / 60_000));
+      heard =
+        minutes <= CLOUD_QUIET_MINUTES
+          ? ` Eufy's cloud heard from it ${minutes} minutes ago, so it's on and online, and only live connections fail.`
+          : ` Eufy's cloud last heard from it ${minutes} minutes ago, so check its power and signal first.`;
+    }
+    await this.alerts.raise(
+      "camera_not_checking_in",
+      `the camera isn't checking in for live connections: in ${stalled} of the last ${recent.length} slots whose connects reached Eufy's P2P servers, the servers never had its address, so those connects ran out of time.${heard}`,
+    );
   }
 
   /** Retries hide a failing connect from slot counts while spending battery. A change on Eufy's side would look like this first. */
