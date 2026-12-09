@@ -1654,12 +1654,13 @@ describe("CaptureService", () => {
       };
 
       /** A camera whose connects stall at checking in while `stalled` says so, and work otherwise, as on 2026-12-08. */
-      async function checkingIn(options: { camera?: CameraInfo; steps?: ConnectSteps } = {}): Promise<{ h: Harness; stall: (on: boolean) => void }> {
+      async function checkingIn(options: { camera?: CameraInfo; steps?: ConnectSteps; config?: ServiceConfig } = {}): Promise<{ h: Harness; stall: (on: boolean) => void }> {
         let stalled = false;
         const h = await harness({
           open: async () => (stalled ? await unreachable() : await fresh()),
           connectSteps: () => (stalled ? (options.steps ?? STALLED) : FOUND),
           ...(options.camera ? { camera: options.camera } : {}),
+          ...(options.config ? { config: options.config } : {}),
         });
         return { h, stall: (on) => (stalled = on) };
       }
@@ -1691,6 +1692,18 @@ describe("CaptureService", () => {
         assert.deepEqual(recoveries(h), [], "a frame that gets through isn't a recovery");
         await runAt(h, [40]);
         assert.equal(recoveries(h).length, 1);
+        h.state.close();
+      });
+
+      it("keeps reminding while one slot in six still stalls, since that's the same trouble", async () => {
+        const { h, stall } = await checkingIn({ config: serviceConfig({ alerts: { ...DEFAULT_SERVICE_CONFIG.alerts, reminder_hours: 0.5 } }) });
+        for (let minute = 0; minute <= 40; minute += 5) {
+          stall(minute === 0 || minute === 5 || minute === 30);
+          await runAt(h, [minute]);
+        }
+        assert.equal(problems(h).length, 2, h.notices.join("; "));
+        assert.match(problems(h)[1] ?? "", /^Time-lapse problem continues since .*: the camera isn't checking in for live connections: in 1 of the last 6 slots/);
+        assert.deepEqual(recoveries(h), []);
         h.state.close();
       });
 

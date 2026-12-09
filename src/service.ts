@@ -1218,8 +1218,9 @@ export class CaptureService {
       await this.alerts.clear("camera_not_checking_in");
       return;
     }
-    // Between the two, an alert already raised stays, and none is started.
-    if (stalled < CHECK_IN_ALERT_SLOTS) return;
+    // Between the two, none is started, and one already going carries on, since only raising it sends its reminders.
+    const going = this.state.getAlert("camera_not_checking_in");
+    if (stalled < CHECK_IN_ALERT_SLOTS && (going === undefined || going.recovery_owed_since !== null)) return;
     // A failed cloud read leaves the newest row without a time, and the last one with a time still says when it was heard.
     const observedAt = this.state.latestBattery()?.observed_at ?? this.state.lastKnownBattery()?.observed_at ?? null;
     let heard = "";
