@@ -14,6 +14,39 @@ function isBusy(error: unknown): boolean {
   return error instanceof Error && (error as { errcode?: unknown }).errcode === SQLITE_BUSY;
 }
 
+/** Time for {@link switchToWal}: the real one, or a test's, since SQLite's instant busy can't be made to happen on demand. */
+export interface WalSwitchClock {
+  now(): number;
+  pause(ms: number): void;
+}
+
+const SYSTEM_CLOCK: WalSwitchClock = {
+  now: () => Date.now(),
+  pause: (ms) => {
+    Atomics.wait(PAUSE, 0, 0, ms);
+  },
+};
+
+/**
+ * Switches `db` to WAL. When several processes open a new file at once, SQLite can find it busy and say so at once,
+ * without waiting out busy_timeout, so this tries again for a while. Any other error goes straight up.
+ */
+export function switchToWal(db: Pick<DatabaseSync, "exec">, path: string, clock: WalSwitchClock = SYSTEM_CLOCK): void {
+  const giveUpAt = clock.now() + WAL_SWITCH_LIMIT_MS;
+  for (;;) {
+    try {
+      db.exec("PRAGMA journal_mode = WAL");
+      return;
+    } catch (error) {
+      if (!isBusy(error)) throw error;
+      if (clock.now() >= giveUpAt) {
+        throw new Error(`Another process kept the state database at ${path} busy for ${WAL_SWITCH_LIMIT_MS / 1000} seconds while this one opened it. Stop whatever else has it open, then try again.`, { cause: error });
+      }
+      clock.pause(WAL_SWITCH_RETRY_MS);
+    }
+  }
+}
+
 /**
  * The service's durable state. Owner and sole migrator: this module. The MIGRATIONS array is the schema of
  * record, and PRAGMA user_version is its version. Readers go through this class.
@@ -222,7 +255,7 @@ export class State {
     this.now = now;
     // In this order: switching to WAL needs the file to itself, so it's the first thing that can find it busy.
     this.db.exec("PRAGMA busy_timeout = 5000");
-    this.switchToWal(path);
+    switchToWal(this.db, path);
     this.migrate();
   }
 
@@ -230,22 +263,6 @@ export class State {
    * Processes switching a new file to WAL at once each read it, then need it to themselves, and SQLite breaks that deadlock by
    * answering one of them busy straight away instead of waiting out busy_timeout. Only that answer is tried again, for a while.
    */
-  private switchToWal(path: string): void {
-    const giveUpAt = Date.now() + WAL_SWITCH_LIMIT_MS;
-    for (;;) {
-      try {
-        this.db.exec("PRAGMA journal_mode = WAL");
-        return;
-      } catch (error) {
-        if (!isBusy(error)) throw error;
-        if (Date.now() >= giveUpAt) {
-          throw new Error(`Another process kept the state database at ${path} busy for ${WAL_SWITCH_LIMIT_MS / 1000} seconds while this one opened it. Stop whatever else has it open, then try again.`, { cause: error });
-        }
-        Atomics.wait(PAUSE, 0, 0, WAL_SWITCH_RETRY_MS);
-      }
-    }
-  }
-
   private schemaVersion(): number {
     return (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
   }
