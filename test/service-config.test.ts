@@ -59,7 +59,8 @@ describe("loadServiceConfig", () => {
     ["tiers that leave low batteries with no rate", { cadence: { tiers: [{ battery_at_least: 60, every_minutes: 5 }] } }, /battery_at_least 0/],
     ["resume at or below pause", { battery: { resume_at_or_above_percent: 25 } }, /flap/],
     ["a slot deadline too short for its retries", { capture: { slot_deadline_seconds: 100 } }, /too short/],
-    ["a slot deadline with no room for the steps around a frame", { capture: { slot_deadline_seconds: 239 } }, /too short/],
+    // Three tries of 40 s, two 5 s waits, and 55 s to get the camera ready: 185 s.
+    ["a slot deadline with no room for the steps around a frame", { capture: { slot_deadline_seconds: 184 } }, /too short/],
     ["a non-boolean reset switch", { framing: { reset_before_frame: "yes" } }, /reset_before_frame/],
     ["a zero alert threshold", { framing: { alert_after_off_target_slots: 0 } }, /alert_after_off_target_slots/],
     ["a log retention of zero", { storage: { keep_logs_days: 0 } }, /keep_logs_days/],
@@ -117,6 +118,10 @@ describe("loadServiceConfig", () => {
 
   it("lets a bug through as itself, not as a bad config", () => {
     assert.throws(() => loadServiceConfig("a\0b"), (error: Error) => error instanceof TypeError && !(error instanceof ConfigError));
+  });
+
+  it("keeps no time back in a slot for turning tracking on, which the service never does", async () => {
+    assert.equal((await load({ capture: { slot_deadline_seconds: 185 } })).capture.slot_deadline_seconds, 185);
   });
 
   it("accepts a complete Telegram route", async () => {

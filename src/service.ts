@@ -77,10 +77,6 @@ const FRAMING_REFERENCE_DAYS = 3;
 /** How many times to try getting the camera ready for one frame. */
 const FRAME_RESET_TRIES = 2;
 const FRAME_STEP_MS = FRAME_STEP_SECONDS * 1000;
-/** How long to wait between tries at turning tracking back on, once a slot hasn't managed it. */
-const TRACKING_RETRY_MS = 5 * 60_000;
-/** On the first real afternoon a failure here cleared itself in under 3 minutes, and that's not worth two messages. */
-const TRACKING_ALERT_AFTER_MS = 15 * 60_000;
 const DAY_MS = 86_400_000;
 
 interface JudgedFrame {
@@ -139,7 +135,6 @@ export class CaptureService {
   /** A failure from background work, which the next tick raises so it takes the same path as any other crash. */
   private backgroundFailure: Error | undefined;
   private dailyReportReadFor: string | undefined;
-  private trackingRetryAtMs: number | undefined;
   /** Unset until the service runs. */
   private loopBeatAt: number | undefined;
   private loopDeclaredStuck = false;
@@ -477,7 +472,6 @@ export class CaptureService {
       return 0;
     }
     await this.renewLoginIfDue();
-    await this.resumeTrackingIfOwed();
     await this.sendDailyReportIfDue();
     const next = this.state.nextPending(now);
     return next === undefined ? IDLE_WAKE_MS : Math.min(IDLE_WAKE_MS, Math.max(0, Date.parse(next.scheduled_at_utc) - now.getTime()));
@@ -798,7 +792,7 @@ export class CaptureService {
       result = await withCameraLock(
         this.lockPath,
         async (lockLost) => {
-          const taken = await captureSlot({
+          return await captureSlot({
             adapter,
             cameraKey: camera.key,
             slotDir,
@@ -809,8 +803,7 @@ export class CaptureService {
             minHeight: this.options.minHeight,
             maxTries: this.config.capture.max_attempts,
             retryDelayMs: this.config.capture.retry_delay_seconds * 1000,
-            // Turning tracking back on has to fit too, so a try can't start that would leave no time for it.
-            slotDeadlineMs: positionId === undefined ? remainingMs : remainingMs - FRAME_STEP_MS,
+            slotDeadlineMs: remainingMs,
             signal: AbortSignal.any([signal, lockLost]),
             log: this.options.log,
             sleep: this.sleep,
@@ -833,10 +826,6 @@ export class CaptureService {
                   },
                 }),
           });
-          // A connection that may still be closing could cut this off, and a lost lock isn't ours to act under. The next idle wake does it instead.
-          const closed = [taken.chosen, ...taken.otherTries].every((record) => record.cleanup.status === "ok");
-          if (positionId !== undefined && closed && !lockLost.aborted) await this.resumeTracking(adapter, camera);
-          return taken;
         },
         this.lockOptions,
       );
@@ -1052,21 +1041,18 @@ export class CaptureService {
   }
 
   /**
-   * Stops the camera chasing what it detects, and sends it back to its position. This can't cost a frame: a failed reset
-   * usually leaves the camera where it belongs, and the check on the frame catches it when it doesn't. Says whether the
-   * camera went to its saved position.
+   * Turns the camera's tracking off, and sends it back to its position. This can't cost a frame: a failed reset usually leaves
+   * the camera where it belongs, and the check on the frame catches it when it doesn't. Says whether the camera went to its
+   * saved position.
    */
   private async resetCamera(adapter: CameraAdapter, camera: CameraInfo, positionId: number, deadlineAtMs: number): Promise<boolean> {
     const { acquisition_timeout_seconds: acquire, cleanup_timeout_seconds: cleanup } = this.config.capture;
     for (let attempt = 1; attempt <= FRAME_RESET_TRIES; attempt += 1) {
-      // This step, a capture, and turning tracking back on. Without room for all three, the frame is what matters.
-      if (this.now().getTime() + 2 * FRAME_STEP_MS + (acquire + cleanup) * 1000 > deadlineAtMs) {
+      // This step and a capture. Without room for both, the frame is what matters.
+      if (this.now().getTime() + FRAME_STEP_MS + (acquire + cleanup) * 1000 > deadlineAtMs) {
         this.options.log("not resetting the camera: there's only time left for the frame");
         return false;
       }
-      // Written before tracking goes off, so a process that dies from here on still owes turning it back on. An earlier
-      // time is kept: tracking has been off since then, and the alert counts from it.
-      if (this.state.getFlag("tracking_paused_at") === undefined) this.state.setFlag("tracking_paused_at", this.now().toISOString());
       try {
         const outcome = await adapter.prepareFrame(camera.key, positionId);
         if (outcome === "gone") await this.alerts.raise("framing_position_gone", "the camera's saved position no longer exists, so it can't go back to it. Aim it where it should be, then run framing set");
@@ -1078,48 +1064,6 @@ export class CaptureService {
       }
     }
     return false;
-  }
-
-  private async resumeTracking(adapter: CameraAdapter, camera: CameraInfo): Promise<void> {
-    try {
-      await adapter.resumeTracking(camera.key);
-    } catch (error) {
-      if (!(error instanceof CaptureFailure)) throw error;
-      this.state.addEvent("tracking_resume_failed", error.message);
-      this.options.log(`couldn't turn the camera's tracking back on, and will try again: ${error.message}`);
-      return;
-    }
-    this.state.setFlag("tracking_paused_at", null);
-    await this.alerts.clear("tracking_left_off");
-  }
-
-  /** For a slot that couldn't turn tracking back on, or a process that died before it could. */
-  private async resumeTrackingIfOwed(): Promise<void> {
-    const pausedAt = this.state.getFlag("tracking_paused_at");
-    if (pausedAt === undefined) return;
-    const now = this.now();
-    if (this.trackingRetryAtMs !== undefined && now.getTime() < this.trackingRetryAtMs) return;
-    // A slot about to start does this itself when it's done, and holding the camera now could cost it its frame.
-    const next = this.state.nextPending(now);
-    if (next !== undefined && Date.parse(next.scheduled_at_utc) - now.getTime() < FRAME_STEP_MS) return;
-    this.trackingRetryAtMs = now.getTime() + TRACKING_RETRY_MS;
-    let outcome: void | CaptureFailure;
-    try {
-      outcome = await this.onCamera((adapter, camera) => adapter.resumeTracking(camera.key));
-    } catch (error) {
-      if (!(error instanceof CameraLockHeldError) && !(error instanceof CameraLockLostError)) throw error;
-      outcome = new CaptureFailure("camera_unreachable", "position", error.message, { cause: error });
-    }
-    if (outcome instanceof CaptureFailure) {
-      this.state.addEvent("tracking_resume_failed", outcome.message);
-      if (now.getTime() - Date.parse(pausedAt) >= TRACKING_ALERT_AFTER_MS) {
-        await this.alerts.raise("tracking_left_off", `the camera's AI tracking is still off after a frame, so events won't follow what they detect. It keeps trying: ${outcome.message}`);
-      }
-      return;
-    }
-    this.state.setFlag("tracking_paused_at", null);
-    this.trackingRetryAtMs = undefined;
-    await this.alerts.clear("tracking_left_off");
   }
 
   /** One piece of camera work outside a slot, for a command that ends straight after. */
