@@ -40,7 +40,7 @@ export interface ServiceConfig {
   logging: { sdk_debug: boolean };
 }
 
-/** The longest one step around a frame can take, getting the camera ready or letting it track again, closing its connection included. */
+/** The longest getting the camera ready for a frame can take, closing its connection included. */
 export const FRAME_STEP_SECONDS = 55;
 
 /** Starting values only. The tiers and the session cap are set by calibration on real solar power. */
@@ -179,7 +179,7 @@ function validate(config: ServiceConfig): void {
   if (typeof retry !== "number" || !Number.isFinite(retry) || retry < 0) fail(`capture.retry_delay_seconds must be 0 or more, got ${JSON.stringify(retry)}.`);
   whole("capture.target_keyframes", keyframes, 1);
   whole("capture.max_attempts", tries, 1);
-  const aroundFrame = config.framing.reset_before_frame ? 2 * FRAME_STEP_SECONDS : 0;
+  const aroundFrame = config.framing.reset_before_frame ? FRAME_STEP_SECONDS : 0;
   if ((acquire + cleanup) * tries + retry * (tries - 1) + aroundFrame > deadline) fail("capture.slot_deadline_seconds is too short for max_attempts to finish, with the steps around a frame.");
 
   const { tolerance_pixels: tolerance, alert_after_off_target_slots: alertAfter, reset_before_frame: resetBeforeFrame } = config.framing;

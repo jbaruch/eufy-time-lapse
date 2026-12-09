@@ -39,8 +39,6 @@ const CAMERA_MODEL_PREFIX = "T86P2";
 /** The spec caps the idle window at five seconds. Teardown closes the session sooner than this anyway. */
 const P2P_IDLE_MS = 5_000;
 const CLOSE_POLL_MS = 100;
-/** What a teardown keeps for closing the connection when it turns tracking back on first. Closes have taken well under a second. */
-const CLOSE_ROOM_MS = 2_000;
 const SWEEP_INTERVAL_MS = 5_000;
 const NETWORK_ERROR_CODES: ReadonlySet<string> = new Set(["ENETUNREACH", "ENETDOWN", "EHOSTUNREACH", "EHOSTDOWN", "ENOTFOUND", "EAI_AGAIN", "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE"]);
 const SOCKET_GONE_CODES: ReadonlySet<string> = new Set(["ERR_SOCKET_DGRAM_NOT_RUNNING", "ERR_SOCKET_CLOSED", "ERR_STREAM_DESTROYED", "EBADF"]);
@@ -61,14 +59,15 @@ const RENEWAL_DIR_PREFIX = "renewal-";
 const TRUST_LIST_TIMEOUT_MS = 20_000;
 const POSITION_TIMEOUT_MS = 90_000;
 const POSITION_CLOSE_TIMEOUT_MS = 10_000;
-/**
- * A save showed on the camera's own list after 5 seconds, not after 2. The move is what was tested with a 6-second wait. The
- * frame's connection is open and keyed, so turning tracking back on over it answers at once or not at all.
- */
-const POSITION_SETTLE: PositionSettle = { saveMs: 5_000, moveMs: 6_000, settingMs: 2_000, inPlaceMs: 3_000 };
-/** Getting ready for a frame, or finishing after one, has a slot to fit in. With POSITION_CLOSE_TIMEOUT_MS this is FRAME_STEP_SECONDS. */
+/** A save showed on the camera's own list after 5 seconds, not after 2. The move is what was tested with a 6-second wait. */
+const POSITION_SETTLE: PositionSettle = { saveMs: 5_000, moveMs: 6_000 };
+/** Getting ready for a frame has a slot to fit in. With POSITION_CLOSE_TIMEOUT_MS this is FRAME_STEP_SECONDS. */
 const FRAME_STEP_TIMEOUT_MS = 45_000;
-/** The camera's motion tracking setting, which the app calls AI tracking. It only took the JSON form, not the scalar one. */
+/**
+ * The camera's motion tracking setting, which the app calls AI tracking. It only took the JSON form, not the scalar one. The site
+ * is busy all day, so tracking would keep moving the camera off its position between frames: the owner keeps it off, and this
+ * adapter only ever turns it off.
+ */
 const MOTION_TRACKING_SETTING = 6016;
 
 /** The SDK's HTTP client, for the trusted-device calls it doesn't wrap. test/mega-adapter.test.ts checks these against the real class. */
@@ -107,9 +106,6 @@ export interface MegaLiveStream {
 export interface PositionSettle {
   saveMs: number;
   moveMs: number;
-  settingMs: number;
-  /** How long a frame's connection gets to take tracking back before it closes anyway. */
-  inPlaceMs: number;
 }
 
 /**
@@ -230,7 +226,7 @@ function timeline(steps: Step[], now: number): string {
     const next = steps[index + 1];
     return next === undefined ? `${doing} (${((now - at) / 1000).toFixed(1)} s, unfinished)` : `${doing} (${((next.at - at) / 1000).toFixed(1)} s)`;
   });
-  return parts.length === 0 ? "" : `: ${parts.join(", ")}`;
+  return `: ${parts.join(", ")}`;
 }
 
 function codecName(codec: string): VideoCodecName {
@@ -327,11 +323,6 @@ export class MegaAdapter implements CameraAdapter {
   private attemptActive = false;
   private readonly settle: PositionSettle;
   private relayUsed = false;
-  /**
-   * Tracking as far as this adapter knows. "turning-off" is a command sent and not confirmed, which may or may not have landed. A
-   * new adapter can't know what an earlier one did, so it starts unknown, and leaves tracking alone until a reset sets it.
-   */
-  private tracking: "unknown" | "on" | "turning-off" | "off" = "unknown";
   private loginNeeded = false;
   private unexpectedConnections = 0;
   private readonly identifiers = new Set<string>();
@@ -597,12 +588,6 @@ export class MegaAdapter implements CameraAdapter {
       throw new CaptureFailure(failure.reason, failure.phase, `${failure.message} ${describeUnfinishedConnect(this.steps)}`, { cause: failure.cause });
     }
     const connectMs = Date.now() - startedAt;
-    // No frame with tracking on that this adapter turned on. A retry whose reset failed or had no time follows a frame whose
-    // teardown turned tracking back on, and without this it could catch the camera mid-chase.
-    if (this.tracking === "on" || this.tracking === "turning-off") {
-      this.tracking = "turning-off";
-      if (await this.setTrackingInPlace(cameraKey, false)) this.tracking = "off";
-    }
 
     let stream: MegaLiveStream;
     try {
@@ -666,17 +651,8 @@ export class MegaAdapter implements CameraAdapter {
     const startedAt = Date.now();
     const problems: string[] = [];
     this.steps = null;
-    const afterFrame = this.stream !== undefined;
     this.stream?.stop();
     this.stream = undefined;
-    // While the frame's connection is still open. A new one straight after it closes is the one the camera tends to drop. Only
-    // with room left to close in, since the caller gives up on the whole teardown at timeoutMs; without it, resumeTracking does it.
-    const room = timeoutMs - this.settle.inPlaceMs - this.settle.settingMs >= CLOSE_ROOM_MS;
-    if (afterFrame && room && (this.tracking === "off" || this.tracking === "turning-off") && (await this.setTrackingInPlace(cameraKey, true))) {
-      // As with a move, closing the connection straight away could lose it.
-      await delay(this.settle.settingMs);
-      this.tracking = "on";
-    }
     await this.client.disconnect().catch((error: unknown) => {
       if (!isDisconnectFailure(error)) throw error;
       problems.push(`disconnect failed: ${this.scrub(error.message)}`);
@@ -706,7 +682,7 @@ export class MegaAdapter implements CameraAdapter {
     this.attemptActive = true;
     let deadline: NodeJS.Timeout | undefined;
     let succeeded = false;
-    // Work that names its steps gets a timeout that says which one never finished, and what the others cost.
+    // Each piece of work names its steps, so a timeout says which one never finished, and what the others cost.
     const steps: Step[] = [];
     // The race below doesn't stop the work. This does, at its next step, so nothing it does late reaches the camera.
     const expiry = new AbortController();
@@ -777,8 +753,8 @@ export class MegaAdapter implements CameraAdapter {
     );
   }
 
-  private setMotionTracking(cameraKey: string, on: boolean): Promise<void> {
-    return this.client.routeCommand(cameraKey, { kind: "set-json", param: MOTION_TRACKING_SETTING, data: { value: on ? 1 : 0 }, channel: 0 });
+  private turnTrackingOff(cameraKey: string): Promise<void> {
+    return this.client.routeCommand(cameraKey, { kind: "set-json", param: MOTION_TRACKING_SETTING, data: { value: 0 }, channel: 0 });
   }
 
   async prepareFrame(cameraKey: string, positionId: number): Promise<"ready" | "gone"> {
@@ -789,13 +765,10 @@ export class MegaAdapter implements CameraAdapter {
         // On its own, though the first command would connect anyway, so a timeout can tell a slow connection from a silent camera.
         step("connecting");
         await this.connect(cameraKey, this.client.getP2pSessions().size === 0, signal);
-        // First, so a frame taken without its position still can't be taken mid-chase.
+        // First, so a frame taken without its position still can't be taken mid-chase. Nothing turns it back on, so turning it
+        // off here also undoes it being turned on in the app.
         step("turning tracking off");
-        this.tracking = "turning-off";
-        await this.setMotionTracking(cameraKey, false);
-        // An answer that comes after the deadline mustn't say tracking is off over whatever a retry has done since.
-        signal.throwIfAborted();
-        this.tracking = "off";
+        await this.turnTrackingOff(cameraKey);
         // A position can be deleted in the app, and there's nothing to go to then.
         step("reading its saved positions");
         if ((await list()).find((position) => position.id === positionId)?.raw.enable !== 1) return "gone";
@@ -809,52 +782,6 @@ export class MegaAdapter implements CameraAdapter {
       // Left open for the frame. A new connection straight after closing this one came back at 720p, and ended within seconds.
       { timeoutMs: FRAME_STEP_TIMEOUT_MS, keepOpen: true, advice: "Trying again is safe, and the unfinished step says whether the connection or the camera was slow." },
     );
-  }
-
-  async resumeTracking(cameraKey: string): Promise<void> {
-    // The frame's connection already did it, so there's no need to wake the camera again.
-    if (this.tracking === "on") return;
-    await this.withPositions(
-      cameraKey,
-      async () => {
-        await this.setMotionTracking(cameraKey, true);
-        // As with a move, closing the connection straight away could lose it.
-        await delay(this.settle.settingMs);
-      },
-      { timeoutMs: FRAME_STEP_TIMEOUT_MS, advice: "Trying again is safe." },
-    );
-    this.tracking = "on";
-  }
-
-  /**
-   * Sets tracking over the connection a frame is using, and says whether the camera took it in time. A failure only warns: a
-   * frame goes ahead regardless, and tracking left off is resumeTracking's to fix. A bug propagates.
-   */
-  private async setTrackingInPlace(cameraKey: string, on: boolean): Promise<boolean> {
-    const what = on ? "take tracking back" : "turn tracking off for this frame";
-    const then = on ? ", so it's tried again on a new one" : "";
-    let timer: NodeJS.Timeout | undefined;
-    let decided = false;
-    const expired = new Promise<"expired">((resolve) => {
-      timer = setTimeout(() => resolve("expired"), this.settle.inPlaceMs);
-    });
-    const command = this.setMotionTracking(cameraKey, on);
-    // The race below would quietly absorb a rejection that comes after the deadline has won. A bug still has to surface.
-    command.catch((error: unknown) => {
-      if (decided && !isCameraError(error)) this.onFatal(error instanceof Error ? error : new Error(String(error)));
-    });
-    try {
-      if ((await Promise.race([command.then(() => "sent" as const), expired])) === "sent") return true;
-      this.warn(`the frame's connection didn't ${what} within ${this.settle.inPlaceMs / 1000} seconds${then}`);
-      return false;
-    } catch (error) {
-      if (!isCameraError(error)) throw error;
-      this.warn(`the frame's connection couldn't ${what}${then}: ${this.scrub(error.message)}`);
-      return false;
-    } finally {
-      decided = true;
-      clearTimeout(timer);
-    }
   }
 
   async forgetPosition(cameraKey: string, positionId: number): Promise<void> {

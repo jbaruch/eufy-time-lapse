@@ -388,7 +388,6 @@ describe("CaptureService", () => {
       assert.deepEqual(calls, []);
       assert.deepEqual(checks(h), []);
       assert.deepEqual(h.adapter.frameResets, []);
-      assert.equal(h.adapter.trackingResumes, 0);
       h.state.close();
     });
 
@@ -451,20 +450,22 @@ describe("CaptureService", () => {
       h.state.close();
     });
 
-    it("sends the camera to its position before each frame, and lets it track again after", async () => {
+    it("sends the camera to its position before each frame, and never turns tracking back on after", async () => {
       const h = await guarded([steady, steady]);
       await runAt(h, [0, 5]);
-      assert.deepEqual(h.adapter.steps, ["reset 3", "capture", "resume", "reset 3", "capture", "resume"]);
+      // A reset is what turns tracking off, and nothing turns it on, between slots included.
+      h.clock.ms += 2.5 * MINUTE;
+      await h.service.tick(h.signal);
+      assert.deepEqual(h.adapter.steps, ["reset 3", "capture", "reset 3", "capture"]);
       assert.deepEqual(checks(h).map((check) => check.status), ["on_target", "on_target"]);
       assert.deepEqual(about(h), []);
-      assert.equal(h.state.getFlag("tracking_paused_at"), undefined);
       h.state.close();
     });
 
     it("goes back and takes the frame again when it's off target", async () => {
       const h = await guarded([panned, steady]);
       await runAt(h, [0]);
-      assert.deepEqual(h.adapter.steps, ["reset 3", "capture", "reset 3", "capture", "resume"]);
+      assert.deepEqual(h.adapter.steps, ["reset 3", "capture", "reset 3", "capture"]);
       assert.deepEqual(checks(h).map((check) => check.status), ["on_target"], "the frame kept is the one that came out right");
       assert.equal(h.state.latestCapture()?.slot_id !== null, true);
       assert.equal(h.state.getSlot(`${h.state.latestCapture()?.slot_id}`)?.state, "captured");
@@ -474,7 +475,7 @@ describe("CaptureService", () => {
     it("keeps the last frame, flagged, when every try came out off target", async () => {
       const h = await guarded([panned, panned, panned]);
       await runAt(h, [0]);
-      assert.deepEqual(h.adapter.steps, ["reset 3", "capture", "reset 3", "capture", "reset 3", "capture", "resume"]);
+      assert.deepEqual(h.adapter.steps, ["reset 3", "capture", "reset 3", "capture", "reset 3", "capture"]);
       assert.deepEqual(checks(h), [{ status: "off_target", dx: 400, dy: -16 }]);
       assert.equal(h.state.getSlot(`${h.state.latestCapture()?.slot_id}`)?.state, "captured");
       h.state.close();
@@ -604,7 +605,7 @@ describe("CaptureService", () => {
         throw new CaptureFailure("camera_unreachable", "position", "no connection");
       });
       await runAt(h, [0]);
-      assert.deepEqual(h.adapter.steps, ["reset 3", "reset 3", "capture", "resume"]);
+      assert.deepEqual(h.adapter.steps, ["reset 3", "reset 3", "capture"]);
       assert.deepEqual(checks(h).map((check) => check.status), ["unsure"]);
       assert.deepEqual(about(h), []);
       h.state.close();
@@ -615,7 +616,7 @@ describe("CaptureService", () => {
       await runAt(h, [0]);
       const first = h.state.latestCapture()?.capture_id ?? "none";
       await runAt(h, [5]);
-      assert.deepEqual(h.adapter.steps, ["reset 3", "capture", "resume", "reset 3", "capture", "resume"]);
+      assert.deepEqual(h.adapter.steps, ["reset 3", "capture", "reset 3", "capture"]);
       assert.deepEqual(checks(h).map((check) => check.status), ["on_target", "on_target"]);
       const [reference] = h.calls.at(-1) as [string, string];
       assert.ok(reference.includes(first), "the second frame is compared with the first");
@@ -763,7 +764,7 @@ describe("CaptureService", () => {
       h.adapter.setFrameReset(() => "gone");
       await runAt(h, [0]);
       assert.match(h.notices.find((notice) => /no longer exists/.test(notice)) ?? "", /framing set/);
-      assert.deepEqual(h.adapter.steps, ["reset 3", "capture", "resume"]);
+      assert.deepEqual(h.adapter.steps, ["reset 3", "capture"]);
       assert.equal(h.state.getSlot(`${h.state.latestCapture()?.slot_id}`)?.state, "captured");
       h.state.close();
     });
@@ -776,8 +777,6 @@ describe("CaptureService", () => {
       assert.equal(h.state.getAlert("framing_position_gone"), undefined);
       h.state.close();
     });
-
-    const trackingAlerts = (h: Harness): string[] => h.notices.filter((notice) => /AI tracking/.test(notice));
 
     const events = (h: Harness, kind: string): number => {
       const raw = new DatabaseSync(join(h.dataDir, "state.sqlite"), { readOnly: true });
@@ -794,7 +793,7 @@ describe("CaptureService", () => {
         return "ready";
       });
       await runAt(h, [0]);
-      assert.deepEqual(h.adapter.steps, ["reset 3", "reset 3", "capture", "resume"]);
+      assert.deepEqual(h.adapter.steps, ["reset 3", "reset 3", "capture"]);
       assert.equal(events(h, "framing_reset_failed"), 1);
       h.state.close();
     });
@@ -805,7 +804,7 @@ describe("CaptureService", () => {
         throw new CaptureFailure("camera_unreachable", "position", "no connection");
       });
       await runAt(h, [0]);
-      assert.deepEqual(h.adapter.steps, ["reset 3", "reset 3", "capture", "resume"]);
+      assert.deepEqual(h.adapter.steps, ["reset 3", "reset 3", "capture"]);
       assert.equal(events(h, "framing_reset_failed"), 2);
       assert.equal(h.state.getSlot(`${h.state.latestCapture()?.slot_id}`)?.state, "captured");
       h.state.close();
@@ -820,7 +819,7 @@ describe("CaptureService", () => {
       h.state.close();
     });
 
-    it("keeps time for turning tracking back on when it decides on another try", async () => {
+    it("decides on another try with nothing kept back for turning tracking on, which it never does", async () => {
       let h: Harness | undefined;
       const { compare } = scripted();
       const slow = async (): Promise<LiveSession> => {
@@ -830,10 +829,10 @@ describe("CaptureService", () => {
       h = await harness({ open: slow, compareFrames: compare, startMs: BEFORE_FIRST_SLOT });
       h.state.setFlag("first_started_at", new Date(BEFORE_FIRST_SLOT).toISOString());
       h.state.setFlag("framing_position_id", "3");
-      // Another try needs 100 s after the first's 40. That fits in the 170 s left, but not with 55 s kept back for tracking.
+      // Another try needs 100 s after the first's 40. That fits in the 170 s left, which it didn't with 55 s kept back for tracking.
       h.clock.ms = AT_0800 + (DEFAULT_SERVICE_CONFIG.capture.slot_deadline_seconds - 170) * 1000;
       await h.service.tick(h.signal);
-      assert.equal(h.adapter.opens, 1);
+      assert.equal(h.adapter.opens, 2);
       h.state.close();
     });
 
@@ -843,142 +842,6 @@ describe("CaptureService", () => {
       await runAt(h, [4]);
       assert.deepEqual(h.adapter.frameResets, []);
       assert.deepEqual([h.state.getSlot(SLOT_0800)?.state, h.state.getSlot(SLOT_0800)?.reason], ["captured", null]);
-      h.state.close();
-    });
-
-    it("keeps the frame when tracking can't be turned back on, and doesn't alert over a failure that clears itself", async () => {
-      const h = await guarded([steady]);
-      h.adapter.setTrackingResume(() => {
-        throw new CaptureFailure("camera_unreachable", "position", "no connection");
-      });
-      await runAt(h, [0]);
-      assert.equal(h.state.getSlot(`${h.state.latestCapture()?.slot_id}`)?.state, "captured");
-      assert.notEqual(h.state.getFlag("tracking_paused_at"), undefined);
-      assert.equal(h.adapter.trackingResumes, 2, "at the end of the slot, then at the next idle wake");
-      assert.deepEqual(trackingAlerts(h), []);
-      h.adapter.setTrackingResume(() => {});
-      h.clock.ms += 6 * MINUTE;
-      await h.service.tick(h.signal);
-      assert.equal(h.state.getFlag("tracking_paused_at"), undefined);
-      assert.deepEqual(trackingAlerts(h), [], "and nothing to say it recovered either");
-      h.state.close();
-    });
-
-    it("alerts when tracking stays off across slots, counting from when it first went off", async () => {
-      const h = await guarded([]);
-      h.adapter.setTrackingResume(() => {
-        throw new CaptureFailure("camera_unreachable", "position", "no connection");
-      });
-      for (const minute of [0, 5, 10, 15]) {
-        await runAt(h, [minute]);
-        // The idle wake between slots, where tracking is tried again and the alert comes from.
-        h.clock.ms += 2.5 * MINUTE;
-        await h.service.tick(h.signal);
-      }
-      assert.ok(Date.parse(h.state.getFlag("tracking_paused_at") ?? "") < AT_0800 + MINUTE, "still the first slot's time");
-      assert.equal(trackingAlerts(h).length, 1);
-      h.state.close();
-    });
-
-    it("doesn't count tracking as off for a slot too late to touch it", async () => {
-      const h = await guarded([]);
-      h.adapter.setTrackingResume(() => {
-        throw new CaptureFailure("camera_unreachable", "position", "no connection");
-      });
-      // 200 s into the slot: time for the frame, but not for going to the position and back.
-      await runAt(h, [4, 5 + 200 / 60]);
-      assert.equal(h.adapter.steps.filter((step) => step === "capture").length, 1, "the frame is still taken");
-      assert.deepEqual(h.adapter.frameResets, [], "no time to reset");
-      assert.equal(h.state.getFlag("tracking_paused_at"), undefined);
-      h.state.close();
-    });
-
-    it("alerts once tracking has been off for 15 minutes, and says so when it's back", async () => {
-      const h = await harness({ startMs: AT_0800 - 40 * MINUTE });
-      h.adapter.setTrackingResume(() => {
-        throw new CaptureFailure("camera_unreachable", "position", "no connection");
-      });
-      h.state.setFlag("tracking_paused_at", new Date(h.clock.ms - 14 * MINUTE).toISOString());
-      await h.service.tick(h.signal);
-      assert.deepEqual(trackingAlerts(h), [], "14 minutes isn't long enough");
-      h.clock.ms += 6 * MINUTE;
-      await h.service.tick(h.signal);
-      assert.equal(trackingAlerts(h).length, 1);
-      assert.match(trackingAlerts(h)[0] ?? "", /keeps trying/);
-      h.adapter.setTrackingResume(() => {});
-      h.clock.ms += 6 * MINUTE;
-      await h.service.tick(h.signal);
-      assert.match(trackingAlerts(h).at(-1) ?? "", /recovered/);
-      h.state.close();
-    });
-
-    it("leaves 5 minutes between idle tries at turning tracking back on, then clears up when one works", async () => {
-      const h = await guarded([steady]);
-      h.adapter.setTrackingResume(() => {
-        throw new CaptureFailure("camera_unreachable", "position", "no connection");
-      });
-      await runAt(h, [0]);
-      const tries = h.adapter.trackingResumes;
-      h.clock.ms += 4 * MINUTE;
-      await h.service.tick(h.signal);
-      assert.equal(h.adapter.trackingResumes, tries, "still inside the wait");
-      h.adapter.setTrackingResume(() => {});
-      h.clock.ms += 2 * MINUTE;
-      await h.service.tick(h.signal);
-      await h.service.tick(h.signal);
-      assert.equal(h.state.getFlag("tracking_paused_at"), undefined);
-      h.state.close();
-    });
-
-    it("turns tracking back on after a process died before it could, without taking a frame", async () => {
-      const h = await harness({ startMs: AT_0800 - 2 * MINUTE });
-      h.state.setFlag("tracking_paused_at", new Date(AT_0800 - 3 * MINUTE).toISOString());
-      await h.service.tick(h.signal);
-      assert.equal(h.adapter.trackingResumes, 1);
-      assert.equal(h.state.getFlag("tracking_paused_at"), undefined);
-      assert.deepEqual(h.adapter.steps, ["resume"]);
-      h.state.close();
-    });
-
-    it("leaves tracking to the slot that's about to start, rather than hold the camera", async () => {
-      const h = await harness({ startMs: AT_0800 - 30_000 });
-      h.state.setFlag("tracking_paused_at", new Date(AT_0800 - 3 * MINUTE).toISOString());
-      await h.service.tick(h.signal);
-      assert.equal(h.adapter.trackingResumes, 0);
-      h.state.close();
-    });
-
-    it("waits and alerts, without falling over, when the camera lock is held at an idle wake", async () => {
-      const h = await harness({ startMs: AT_0800 - 2 * MINUTE });
-      h.state.setFlag("tracking_paused_at", new Date(AT_0800 - 20 * MINUTE).toISOString());
-      await withCameraLock(join(h.dataDir, "camera-lock.sqlite"), async () => {
-        await h.service.tick(h.signal);
-      });
-      assert.equal(h.adapter.trackingResumes, 0);
-      assert.notEqual(h.state.getFlag("tracking_paused_at"), undefined);
-      assert.equal(trackingAlerts(h).length, 1);
-      h.state.close();
-    });
-
-    it("lets a bug in turning tracking back on through", async () => {
-      const h = await guarded([steady]);
-      h.adapter.setTrackingResume(() => {
-        throw new TypeError("not a function");
-      });
-      await assert.rejects(runAt(h, [0]), TypeError);
-      h.state.close();
-    });
-
-    it("doesn't turn tracking back on over a connection that may still be closing, and leaves it to the idle wake", async () => {
-      const { compare } = scripted(steady);
-      const h = await harness({ compareFrames: compare, startMs: AT_0800, teardown: async () => ({ status: "timeout", detail: "still closing" }) });
-      h.state.setFlag("framing_position_id", "3");
-      await h.service.tick(h.signal);
-      assert.deepEqual(h.adapter.steps, ["reset 3", "capture"]);
-      assert.notEqual(h.state.getFlag("tracking_paused_at"), undefined);
-      await h.service.tick(h.signal);
-      assert.deepEqual(h.adapter.steps, ["reset 3", "capture", "resume"]);
-      assert.equal(h.state.getFlag("tracking_paused_at"), undefined);
       h.state.close();
     });
 

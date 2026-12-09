@@ -122,7 +122,6 @@ export interface MockBehavior {
   trustOutcome?: boolean;
   /** What a return to a saved position does, by default answering "returned". */
   frameReset?: () => "ready" | "gone";
-  trackingResume?: () => void;
   connectSteps?: () => ConnectSteps | null;
 }
 
@@ -138,7 +137,6 @@ export class MockAdapter implements CameraAdapter {
   /** What was asked of the camera, in order, for tests of the order. */
   steps: string[] = [];
   frameResets: number[] = [];
-  trackingResumes = 0;
   forgottenPositions: number[] = [];
   forgetFailure: Error | undefined;
   private readonly behavior: MockBehavior;
@@ -195,10 +193,6 @@ export class MockAdapter implements CameraAdapter {
     this.behavior.frameReset = behavior;
   }
 
-  setTrackingResume(behavior: () => void): void {
-    this.behavior.trackingResume = behavior;
-  }
-
   async savePosition(): Promise<number> {
     const slot = 3 + this.savedPositions.length;
     this.savedPositions.push(slot);
@@ -209,12 +203,6 @@ export class MockAdapter implements CameraAdapter {
     this.steps.push(`reset ${positionId}`);
     this.frameResets.push(positionId);
     return this.behavior.frameReset?.() ?? "ready";
-  }
-
-  async resumeTracking(): Promise<void> {
-    this.steps.push("resume");
-    this.trackingResumes += 1;
-    this.behavior.trackingResume?.();
   }
 
   async forgetPosition(_cameraKey: string, positionId: number): Promise<void> {

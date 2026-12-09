@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { EufyMega, FileSessionStore, LoginStatus, MegaApiError, P2PSession, SessionExpiredError, StationUnreachableError } from "@mega-yfue/eufy-sdk";
 import { CaptureFailure } from "../src/adapters/adapter.ts";
-import type { AuthChallenge, AuthInput, CleanupResult } from "../src/adapters/adapter.ts";
+import type { AuthChallenge, AuthInput } from "../src/adapters/adapter.ts";
 import { createMegaClient, isProgrammingError, isTrustedDevice, MegaAdapter } from "../src/adapters/mega.ts";
 import type { MegaClient, MegaDevice, MegaLiveStream, MegaLoginResult, MegaPositions, SecurityApi } from "../src/adapters/mega.ts";
 
@@ -472,7 +472,7 @@ describe("MegaAdapter saved positions", () => {
   function withPositions(positions: MegaPositions | undefined, onFatal?: (error: Error) => void): { adapter: MegaAdapter; client: FakeClient; warnings: string[] } {
     const client = new FakeClient();
     const warnings: string[] = [];
-    const adapter = new MegaAdapter(client, (message) => warnings.push(message), () => {}, onFatal, undefined, { saveMs: 0, moveMs: 0, settingMs: 0, inPlaceMs: 50 });
+    const adapter = new MegaAdapter(client, (message) => warnings.push(message), () => {}, onFatal, undefined, { saveMs: 0, moveMs: 0 });
     client.device = fakeDevice(positions === undefined ? {} : { ptz: () => ({ preset: () => positions }) });
     return { adapter, client, warnings };
   }
@@ -531,7 +531,7 @@ describe("MegaAdapter saved positions", () => {
     const { adapter, client } = withPositions(c.positions);
     const before = client.disconnects;
     client.sessions.set(SERIAL, {});
-    await adapter.resumeTracking(SERIAL);
+    await adapter.forgetPosition(SERIAL, 3);
     assert.ok(client.disconnects > before);
     assert.equal(adapter.unexpectedConnectionCount(), 0);
     await adapter.shutdown();
@@ -540,7 +540,7 @@ describe("MegaAdapter saved positions", () => {
   it("logs in again before using the camera if it's been closed", async () => {
     const c = camera([0, 3]);
     const { adapter, client } = withPositions(c.positions);
-    await adapter.resumeTracking(SERIAL);
+    await adapter.forgetPosition(SERIAL, 3);
     const logins = client.logins;
     await adapter.prepareFrame(SERIAL, 3);
     assert.ok(client.logins > logins);
@@ -613,21 +613,6 @@ describe("MegaAdapter saved positions", () => {
       await adapter.shutdown();
     });
 
-    it("leaves the steps out of the message for work that names none", async (t) => {
-      t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
-      const { adapter, client } = withPositions(camera([0, 3]).positions);
-      let routed = false;
-      client.routeCommand = () => {
-        routed = true;
-        return new Promise(() => {});
-      };
-      const resume = assert.rejects(adapter.resumeTracking(SERIAL), { message: "The camera didn't finish with its saved positions within 45 seconds. Trying again is safe." });
-      await untilTrue(() => routed);
-      t.mock.timers.tick(45_000);
-      await resume;
-      await adapter.shutdown();
-    });
-
     it("stops the connection at the deadline, and asks nothing of a camera it reaches late", async (t) => {
       t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
       const c = camera([0, 3]);
@@ -656,38 +641,6 @@ describe("MegaAdapter saved positions", () => {
       assert.deepEqual(client.routed, [], "tracking left alone");
       assert.deepEqual(c.calls, [], "no list, and no move");
       assert.deepEqual(fatal, []);
-      await adapter.shutdown();
-    });
-
-    it("doesn't let a tracking-off answer that lands after its deadline undo what a retry did since", async (t) => {
-      const c = camera([0, 3]);
-      const { adapter, client } = withPositions(c.positions);
-      const log: string[] = [];
-      let lateOff: (() => void) | undefined;
-      const route = client.routeCommand.bind(client);
-      client.routeCommand = (serial, command) => {
-        if (lateOff === undefined) return new Promise((resolve) => (lateOff = () => resolve()));
-        client.sessions.set(SERIAL, {});
-        if (command.kind === "set-json") log.push(`tracking ${(command.data as { value: number }).value}`);
-        return route(serial, command);
-      };
-      t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
-      const first = assert.rejects(adapter.prepareFrame(SERIAL, 3), /turning tracking off \(45\.0 s, unfinished\)/);
-      await untilTrue(() => lateOff !== undefined);
-      t.mock.timers.tick(45_000);
-      await first;
-      t.mock.timers.reset();
-      // The retry: a reset, its frame, and the teardown that turns tracking back on.
-      await adapter.prepareFrame(SERIAL, 3);
-      await adapter.openLiveSession(SERIAL, new AbortController().signal);
-      await adapter.teardown(SERIAL, 5_000);
-      lateOff?.();
-      for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
-      log.length = 0;
-      // A frame with no reset before it, as a retry whose reset had no time takes.
-      await adapter.openLiveSession(SERIAL, new AbortController().signal);
-      assert.deepEqual(log, ["tracking 0"], "it still knows tracking was turned back on, so it turns it off for this frame");
-      await adapter.teardown(SERIAL, 5_000);
       await adapter.shutdown();
     });
 
@@ -816,13 +769,13 @@ describe("MegaAdapter saved positions", () => {
       await adapter.shutdown();
     });
 
-    it(`calls "${message}" a capture failure when turning tracking back on too`, async () => {
+    it(`calls "${message}" a capture failure when turning tracking off too`, async () => {
       const c = camera([0, 3]);
       const { adapter, client } = withPositions(c.positions);
       client.onRoute = () => {
         throw new Error(message);
       };
-      await assert.rejects(adapter.resumeTracking(SERIAL), (error: CaptureFailure) => error instanceof CaptureFailure && error.reason === "camera_unreachable");
+      await assert.rejects(adapter.prepareFrame(SERIAL, 3), (error: CaptureFailure) => error instanceof CaptureFailure && error.reason === "camera_unreachable");
       await adapter.shutdown();
     });
   }
@@ -835,7 +788,7 @@ describe("MegaAdapter saved positions", () => {
       client.onRoute = () => {
         throw Object.assign(new Error("Not running"), { code });
       };
-      await assert.rejects(adapter.resumeTracking(SERIAL), (error: CaptureFailure) => error instanceof CaptureFailure && error.reason === "camera_unreachable" && error.phase === "position");
+      await assert.rejects(adapter.prepareFrame(SERIAL, 3), (error: CaptureFailure) => error instanceof CaptureFailure && error.reason === "camera_unreachable" && error.phase === "position");
       await adapter.shutdown();
     });
   }
@@ -876,291 +829,26 @@ describe("MegaAdapter saved positions", () => {
     await adapter.shutdown();
   });
 
-  /** Room to turn tracking back on and still close: the step is skipped when the caller's budget can't fit it. */
-  const ROOMY_TEARDOWN_MS = 5_000;
-  /** A reset, then the frame on its connection, closed the way a capture closes it. Commands are logged in order with the closes. */
-  async function frameAfterReset(adapter: MegaAdapter, client: FakeClient, log: string[]): Promise<CleanupResult> {
-    await adapter.prepareFrame(SERIAL, 3);
-    await adapter.openLiveSession(SERIAL, new AbortController().signal);
+  it("turns tracking off for a frame and never back on, at its close or for a frame with no reset before it", async () => {
+    const c = camera([0, 3]);
+    const { adapter, client } = withPositions(c.positions);
+    const log: string[] = [];
+    client.onRoute = (command) => {
+      client.sessions.set(SERIAL, {});
+      log.push(`tracking ${command.data.value}`);
+    };
     const disconnect = client.disconnect.bind(client);
     client.disconnect = async () => {
       log.push("close");
       await disconnect();
     };
-    return adapter.teardown(SERIAL, ROOMY_TEARDOWN_MS);
-  }
-  const tracking = (log: string[]) => (command: Parameters<MegaClient["routeCommand"]>[1]): void => {
-    if (command.kind === "set-json") log.push(`tracking ${(command.data as { value: number }).value}`);
-  };
-
-  it("turns tracking back on over the frame's connection, before closing it, and doesn't connect again for it", async () => {
-    const c = camera([0, 3]);
-    const { adapter, client } = withPositions(c.positions);
-    const log: string[] = [];
-    client.onRoute = (command) => {
-      client.sessions.set(SERIAL, {});
-      tracking(log)(command);
-    };
-    const cleanup = await frameAfterReset(adapter, client, log);
-    assert.equal(cleanup.status, "ok");
-    assert.deepEqual(log, ["tracking 0", "tracking 1", "close"]);
-    const closes = client.disconnects;
-    await adapter.resumeTracking(SERIAL);
-    assert.deepEqual(log, ["tracking 0", "tracking 1", "close"], "nothing more sent");
-    assert.equal(client.disconnects, closes, "no new connection to close");
-    await adapter.shutdown();
-  });
-
-  it("leaves tracking alone when closing a frame it didn't turn tracking off for", async () => {
-    const { adapter, client } = withPositions(camera([0, 3]).positions);
-    await adapter.openLiveSession(SERIAL, new AbortController().signal);
-    await adapter.teardown(SERIAL, 1000);
-    assert.deepEqual(client.routed, []);
-    await adapter.shutdown();
-  });
-
-  it("doesn't turn tracking back on when a reset fails, so the frame still isn't taken mid-chase", async () => {
-    const c = camera([0, 3]);
-    c.positions.preview = async () => {
-      throw new StationUnreachableError("SN", 45000);
-    };
-    const { adapter, client } = withPositions(c.positions);
-    const log: string[] = [];
-    client.onRoute = tracking(log);
-    await assert.rejects(adapter.prepareFrame(SERIAL, 3), CaptureFailure);
-    assert.deepEqual(log, ["tracking 0"]);
-    await adapter.shutdown();
-  });
-
-  it("connects again for tracking when the frame's connection wouldn't take it", async () => {
-    const c = camera([0, 3]);
-    const { adapter, client, warnings } = withPositions(c.positions);
-    const log: string[] = [];
-    let refuse = true;
-    client.onRoute = (command) => {
-      client.sessions.set(SERIAL, {});
-      tracking(log)(command);
-      if (command.kind === "set-json" && (command.data as { value: number }).value === 1 && refuse) {
-        refuse = false;
-        throw Object.assign(new Error("Not running"), { code: "ERR_SOCKET_DGRAM_NOT_RUNNING" });
-      }
-    };
-    const cleanup = await frameAfterReset(adapter, client, log);
-    assert.equal(cleanup.status, "ok", "the frame's close is still fine");
-    assert.match(warnings.join("\n"), /couldn't take tracking back/);
-    const closes = client.disconnects;
-    await adapter.resumeTracking(SERIAL);
-    assert.deepEqual(log.filter((entry) => entry === "tracking 1").length, 2, "tried again on a new connection");
-    assert.ok(client.disconnects > closes);
-    await adapter.shutdown();
-  });
-
-  /** A reset and its frame, ready to close, with the next "tracking on" command held until the test lets it go. */
-  async function frameWithHeldResume(onFatal?: (error: Error) => void): Promise<{ adapter: MegaAdapter; client: FakeClient; warnings: string[]; log: string[]; release: { reject: (error: Error) => void } }> {
-    const c = camera([0, 3]);
-    const { adapter, client, warnings } = withPositions(c.positions, onFatal);
-    const log: string[] = [];
-    const release: { reject: (error: Error) => void } = { reject: () => {} };
-    let hold = false;
-    client.routeCommand = async (serial, command) => {
-      client.routed.push({ serial, command });
-      client.sessions.set(SERIAL, {});
-      tracking(log)(command);
-      if (hold && command.kind === "set-json" && (command.data as { value: number }).value === 1) {
-        hold = false;
-        await new Promise<void>((_resolve, reject) => {
-          release.reject = reject;
-        });
-      }
-    };
     await adapter.prepareFrame(SERIAL, 3);
     await adapter.openLiveSession(SERIAL, new AbortController().signal);
-    hold = true;
-    return { adapter, client, warnings, log, release };
-  }
-  const settled = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
-
-  it("closes the frame's connection on time when it doesn't answer, and leaves tracking to a new one", async (t) => {
-    const { adapter, warnings, log } = await frameWithHeldResume();
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const closing = adapter.teardown(SERIAL, ROOMY_TEARDOWN_MS);
-    while (!log.includes("tracking 1")) await settled();
-    t.mock.timers.tick(50);
-    assert.equal((await closing).status, "ok");
-    assert.match(warnings.join("\n"), /didn't take tracking back within/);
-    t.mock.timers.reset();
-    await adapter.resumeTracking(SERIAL);
-    assert.equal(log.filter((entry) => entry === "tracking 1").length, 2, "tried again on a new connection");
-    await adapter.shutdown();
-  });
-
-  it("reports a bug that rejects the frame's command after its time ran out, and nothing else", async (t) => {
-    const fatal: Error[] = [];
-    const late = await frameWithHeldResume((error) => fatal.push(error));
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const closing = late.adapter.teardown(SERIAL, ROOMY_TEARDOWN_MS);
-    while (!late.log.includes("tracking 1")) await settled();
-    t.mock.timers.tick(50);
-    await closing;
-    late.release.reject(new TypeError("not a function"));
-    await settled();
-    assert.equal(fatal.length, 1);
-    assert.ok(fatal[0] instanceof TypeError);
-    t.mock.timers.reset();
-    await late.adapter.shutdown();
-
-    const gone = await frameWithHeldResume((error) => fatal.push(error));
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const closingGone = gone.adapter.teardown(SERIAL, ROOMY_TEARDOWN_MS);
-    while (!gone.log.includes("tracking 1")) await settled();
-    t.mock.timers.tick(50);
-    await closingGone;
-    gone.release.reject(Object.assign(new Error("Not running"), { code: "ERR_SOCKET_DGRAM_NOT_RUNNING" }));
-    await settled();
-    assert.equal(fatal.length, 1, "a camera that answered late is no bug");
-    t.mock.timers.reset();
-    await gone.adapter.shutdown();
-  });
-
-  it("doesn't crash when the closed connection's late tracking command comes back superseded, as on 2026-11-06 and 2026-11-07", async (t) => {
-    // The SDK's own class, which it doesn't export: a bare Error subclass, told apart only by its message.
-    class SessionSupersededError extends Error {}
-    const fatal: Error[] = [];
-    const late = await frameWithHeldResume((error) => fatal.push(error));
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const closing = late.adapter.teardown(SERIAL, ROOMY_TEARDOWN_MS);
-    while (!late.log.includes("tracking 1")) await settled();
-    t.mock.timers.tick(50);
-    await closing;
-    late.release.reject(new SessionSupersededError("P2P session start superseded for SN"));
-    await settled();
-    assert.deepEqual(fatal, [], "a session closed under a waiting command is the teardown's doing, not a bug");
-    t.mock.timers.reset();
-    await late.adapter.shutdown();
-  });
-
-  it("leaves tracking to a new connection when the caller's budget has no room for it before the close", async () => {
-    const c = camera([0, 3]);
-    const { adapter, client } = withPositions(c.positions);
-    const log: string[] = [];
-    client.onRoute = (command) => {
-      client.sessions.set(SERIAL, {});
-      tracking(log)(command);
-    };
-    await adapter.prepareFrame(SERIAL, 3);
+    assert.equal((await adapter.teardown(SERIAL, 5_000)).status, "ok");
+    // A retry whose reset had no time.
     await adapter.openLiveSession(SERIAL, new AbortController().signal);
-    // 1 s can't hold the 50 ms step and still leave room to close.
-    assert.equal((await adapter.teardown(SERIAL, 1000)).status, "ok");
-    assert.deepEqual(log, ["tracking 0"]);
-    await adapter.resumeTracking(SERIAL);
-    assert.deepEqual(log, ["tracking 0", "tracking 1"]);
-    await adapter.shutdown();
-  });
-
-  it("lets a bug in turning tracking back on over the frame's connection through", async () => {
-    const c = camera([0, 3]);
-    const { adapter, client } = withPositions(c.positions);
-    client.onRoute = (command) => {
-      client.sessions.set(SERIAL, {});
-      if (command.kind === "set-json" && (command.data as { value: number }).value === 1) throw new TypeError("not a function");
-    };
-    await adapter.prepareFrame(SERIAL, 3);
-    await adapter.openLiveSession(SERIAL, new AbortController().signal);
-    await assert.rejects(adapter.teardown(SERIAL, ROOMY_TEARDOWN_MS), TypeError);
-    await adapter.shutdown();
-  });
-
-  it("takes a retry's frame with tracking off when its reset had no time, though the last frame turned it back on", async () => {
-    const c = camera([0, 3]);
-    const { adapter, client } = withPositions(c.positions);
-    const log: string[] = [];
-    client.onRoute = (command) => {
-      client.sessions.set(SERIAL, {});
-      tracking(log)(command);
-    };
-    await frameAfterReset(adapter, client, log);
-    // The retry, straight to the frame.
-    await adapter.openLiveSession(SERIAL, new AbortController().signal);
-    assert.equal(log.at(-1), "tracking 0", "off over the frame's connection before it streams");
-    await adapter.teardown(SERIAL, ROOMY_TEARDOWN_MS);
-    assert.deepEqual(log.slice(-3), ["tracking 0", "tracking 1", "close"]);
-    await adapter.shutdown();
-  });
-
-  it("takes a retry's frame with tracking off when its reset couldn't send that", async () => {
-    const c = camera([0, 3]);
-    const { adapter, client } = withPositions(c.positions);
-    const log: string[] = [];
-    client.onRoute = (command) => {
-      client.sessions.set(SERIAL, {});
-      tracking(log)(command);
-    };
-    await frameAfterReset(adapter, client, log);
-    let failReset = true;
-    client.onRoute = (command) => {
-      client.sessions.set(SERIAL, {});
-      tracking(log)(command);
-      if (command.kind === "set-json" && (command.data as { value: number }).value === 0 && failReset) {
-        failReset = false;
-        throw new StationUnreachableError("SN", 45000);
-      }
-    };
-    await assert.rejects(adapter.prepareFrame(SERIAL, 3), CaptureFailure);
-    const before = log.length;
-    await adapter.openLiveSession(SERIAL, new AbortController().signal);
-    assert.deepEqual(log.slice(before), ["tracking 0"], "sent again over the frame's connection");
-    await adapter.shutdown();
-  });
-
-  it("still takes the frame when its connection won't turn tracking off, and turns it back on after", async () => {
-    const c = camera([0, 3]);
-    const { adapter, client, warnings } = withPositions(c.positions);
-    const log: string[] = [];
-    client.onRoute = (command) => {
-      client.sessions.set(SERIAL, {});
-      tracking(log)(command);
-    };
-    await frameAfterReset(adapter, client, log);
-    client.onRoute = (command) => {
-      client.sessions.set(SERIAL, {});
-      tracking(log)(command);
-      if (command.kind === "set-json" && (command.data as { value: number }).value === 0) throw new StationUnreachableError("SN", 45000);
-    };
-    const session = await adapter.openLiveSession(SERIAL, new AbortController().signal);
-    assert.ok(session !== undefined);
-    assert.match(warnings.join("\n"), /couldn't turn tracking off for this frame/);
-    await adapter.teardown(SERIAL, ROOMY_TEARDOWN_MS);
-    assert.deepEqual(log.slice(-3), ["tracking 0", "tracking 1", "close"], "back on, since the off may have landed");
-    await adapter.shutdown();
-  });
-
-  it("doesn't take a new adapter's word that tracking is on, and remembers once it has turned it on", async () => {
-    const { adapter, client } = withPositions(camera([0, 3]).positions);
-    await adapter.resumeTracking(SERIAL);
-    assert.equal(client.routed.length, 1);
-    await adapter.resumeTracking(SERIAL);
-    assert.equal(client.routed.length, 1, "no second wake for a setting already on");
-    await adapter.shutdown();
-  });
-
-  it("counts tracking as off from a reset whose command errored, since it may have landed", async () => {
-    const c = camera([0, 3]);
-    const { adapter, client } = withPositions(c.positions);
-    const log: string[] = [];
-    client.onRoute = (command) => {
-      client.sessions.set(SERIAL, {});
-      tracking(log)(command);
-    };
-    // A first frame leaves tracking on, as far as this adapter knows.
-    await frameAfterReset(adapter, client, log);
-    client.onRoute = (command) => {
-      tracking(log)(command);
-      if (command.kind === "set-json" && (command.data as { value: number }).value === 0) throw new StationUnreachableError("SN", 45000);
-    };
-    await assert.rejects(adapter.prepareFrame(SERIAL, 3), CaptureFailure);
-    const before = log.length;
-    await adapter.resumeTracking(SERIAL);
-    assert.deepEqual(log.slice(before), ["tracking 1", "close"], "it connects to turn tracking back on, rather than trusting the earlier frame");
+    assert.equal((await adapter.teardown(SERIAL, 5_000)).status, "ok");
+    assert.deepEqual(log, ["tracking 0", "close", "close"]);
     await adapter.shutdown();
   });
 
@@ -1204,24 +892,13 @@ describe("MegaAdapter saved positions", () => {
     await adapter.shutdown();
   });
 
-  it("turns tracking back on, closes up, and moves nothing", async () => {
-    const c = camera([0, 3]);
-    const { adapter, client } = withPositions(c.positions);
-    const before = client.disconnects;
-    await adapter.resumeTracking(SERIAL);
-    assert.deepEqual(client.routed, [{ serial: SERIAL, command: { kind: "set-json", param: 6016, data: { value: 1 }, channel: 0 } }]);
-    assert.deepEqual(c.calls, []);
-    assert.ok(client.disconnects > before);
-    await adapter.shutdown();
-  });
-
-  it("calls an unreachable camera a capture failure when turning tracking back on", async () => {
+  it("calls an unreachable camera a capture failure when turning tracking off", async () => {
     const c = camera([0, 3]);
     const { adapter, client } = withPositions(c.positions);
     client.onRoute = () => {
       throw new StationUnreachableError("SN", 45000);
     };
-    await assert.rejects(adapter.resumeTracking(SERIAL), (error: CaptureFailure) => error instanceof CaptureFailure && error.reason === "camera_unreachable" && error.phase === "position");
+    await assert.rejects(adapter.prepareFrame(SERIAL, 3), (error: CaptureFailure) => error instanceof CaptureFailure && error.reason === "camera_unreachable" && error.phase === "position");
     await adapter.shutdown();
   });
 
@@ -1972,7 +1649,7 @@ describe("MegaAdapter connect steps", () => {
   it("gives a frame on the reset's connection the reset's steps, and counts nothing after the connect", async (t) => {
     t.mock.timers.enable({ apis: ["Date"] });
     const client = new FakeClient();
-    const adapter = new MegaAdapter(client, () => {}, () => {}, undefined, undefined, { saveMs: 0, moveMs: 0, settingMs: 0, inPlaceMs: 50 });
+    const adapter = new MegaAdapter(client, () => {}, () => {}, undefined, undefined, { saveMs: 0, moveMs: 0 });
     const positions: MegaPositions = {
       list: async () => [{ id: 3, raw: { enable: 1 } }],
       save: async () => {},
