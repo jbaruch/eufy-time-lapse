@@ -1649,6 +1649,7 @@ describe("CaptureService", () => {
     describe("when the camera stops checking in for live connections", () => {
       const STALLED: ConnectSteps = { lookups: 45, servers_answered_ms: 1012, camera_found_ms: null, relay_ready_ms: null };
       const FOUND: ConnectSteps = { lookups: 9, servers_answered_ms: 900, camera_found_ms: 8_500, relay_ready_ms: 10_600 };
+      const UNANSWERED: ConnectSteps = { lookups: 45, servers_answered_ms: null, camera_found_ms: null, relay_ready_ms: null };
       const unreachable = async (): Promise<LiveSession> => {
         throw new CaptureFailure("camera_unreachable", "connect", "No P2P connection to the camera before the attempt deadline.");
       };
@@ -1677,7 +1678,7 @@ describe("CaptureService", () => {
         stall(true);
         await runAt(h, [10]);
         assert.deepEqual(problems(h), [
-          "Time-lapse problem: the camera isn't checking in for live connections: in 2 of the last 3 slots that tried it, Eufy's P2P servers answered but never had its address, so its connects ran out of time. Eufy's cloud heard from it 10 minutes ago, so it's on and online, and only live connections fail.",
+          "Time-lapse problem: the camera isn't checking in for live connections: in 2 of the last 3 slots whose connects reached Eufy's P2P servers, the servers never had its address, so those connects ran out of time. Eufy's cloud heard from it 10 minutes ago, so it's on and online, and only live connections fail.",
         ]);
         h.state.close();
       });
@@ -1733,8 +1734,24 @@ describe("CaptureService", () => {
         h.state.close();
       });
 
+      it("doesn't call it over while this host can't reach Eufy's servers, since that says nothing about the camera", async () => {
+        let steps = STALLED;
+        const h = await harness({ open: async () => (steps === FOUND ? await fresh() : await unreachable()), connectSteps: () => steps });
+        await runAt(h, [0, 5]);
+        assert.equal(problems(h).length, 1);
+        steps = UNANSWERED;
+        await runAt(h, [10, 15, 20, 25, 30, 35]);
+        assert.deepEqual(recoveries(h), [], "six slots that never reached Eufy aren't six clean ones");
+        steps = FOUND;
+        await runAt(h, [40, 45, 50, 55, 60]);
+        assert.deepEqual(recoveries(h), [], "the two stalls are still among the last six slots that reached Eufy");
+        await runAt(h, [65]);
+        assert.equal(recoveries(h).length, 1);
+        h.state.close();
+      });
+
       it("leaves out connects that never heard from Eufy's servers, which is this host's trouble, not the camera's", async () => {
-        const { h, stall } = await checkingIn({ steps: { lookups: 45, servers_answered_ms: null, camera_found_ms: null, relay_ready_ms: null } });
+        const { h, stall } = await checkingIn({ steps: UNANSWERED });
         stall(true);
         await runAt(h, [0, 5, 10]);
         assert.deepEqual(problems(h), []);
