@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { P2PSession } from "@mega-yfue/eufy-sdk";
-import { SDK_POLICY, setConnectPolicy, setPacketListener } from "../src/adapters/p2p-policy.ts";
+import { addPacketListener, SDK_POLICY, setConnectPolicy } from "../src/adapters/p2p-policy.ts";
 import type { ConnectPolicy, PacketEvent } from "../src/adapters/p2p-policy.ts";
 
 const DID = "ABCDEFG-000123-ABCDE";
@@ -93,9 +93,10 @@ function waitingAtRelayA(session: Internals): void {
 }
 
 describe("connect policy, against the real SDK session", () => {
+  const removals: Array<() => void> = [];
   afterEach(() => {
     setConnectPolicy(SDK_POLICY);
-    setPacketListener(null);
+    for (const remove of removals.splice(0)) remove();
   });
 
   it("keeps the SDK's own wait for the relay by default: 24 rounds", () => {
@@ -283,10 +284,24 @@ describe("connect policy, against the real SDK session", () => {
     setConnectPolicy(quiet);
     const { session } = realSession();
     const seen: PacketEvent[] = [];
-    setPacketListener((event) => seen.push(event));
+    removals.push(addPacketListener((event) => seen.push(event)));
     session.onMessage(relayPacket(), RELAY, session.socket);
     session.sendLookups();
     assert.deepEqual(seen[0] && [seen[0].direction, seen[0].type, seen[0].host], ["in", "f183", RELAY.address]);
     assert.equal(seen[1]?.direction, "out");
+  });
+
+  it("reports each packet to every listener, and stops once a listener is removed", () => {
+    setConnectPolicy(quiet);
+    const { session } = realSession();
+    const first: string[] = [];
+    const second: string[] = [];
+    const removeFirst = addPacketListener((event) => first.push(event.type));
+    removals.push(removeFirst, addPacketListener((event) => second.push(event.type)));
+    session.onMessage(relayPacket(), RELAY, session.socket);
+    removeFirst();
+    session.onMessage(relayPacket(), RELAY, session.socket);
+    assert.deepEqual(first, ["f183"]);
+    assert.deepEqual(second, ["f183", "f183"]);
   });
 });

@@ -16,7 +16,9 @@ import {
 } from "@mega-yfue/eufy-sdk";
 import { CaptureFailure } from "./adapter.ts";
 import { earnDeviceTrust } from "./device-trust.ts";
-import { CELLULAR_POLICY, CONNECT_POLICY_VERSION, setConnectPolicy } from "./p2p-policy.ts";
+import { blankConnectSteps, describeUnfinishedConnect, noteConnectPacket } from "./connect-steps.ts";
+import type { ConnectSteps } from "./connect-steps.ts";
+import { addPacketListener, CELLULAR_POLICY, CONNECT_POLICY_VERSION, setConnectPolicy } from "./p2p-policy.ts";
 import type {
   AbortCause,
   AuthChallenge,
@@ -335,6 +337,11 @@ export class MegaAdapter implements CameraAdapter {
   private readonly identifiers = new Set<string>();
   private readonly onFatal: (error: Error) => void;
   private readonly loginStore: LoginStore | undefined;
+  /** How far the connect behind the open connection got. Packets count toward it only while that connect runs. */
+  private steps: ConnectSteps | null = null;
+  private stepsFrom = 0;
+  private connecting = false;
+  private readonly stopListening: () => void;
 
   /** `onFatal` gets a failure on a background timer, which nothing can catch. By default it ends the process, as any bug should. */
   constructor(client: MegaClient, warn: (message: string) => void, registerSecret: (value: string) => void, onFatal?: (error: Error) => void, loginStore?: LoginStore, settle: PositionSettle = POSITION_SETTLE) {
@@ -344,6 +351,9 @@ export class MegaAdapter implements CameraAdapter {
     this.onFatal = onFatal ?? crash;
     this.warn = warn;
     this.registerSecret = registerSecret;
+    this.stopListening = addPacketListener((packet) => {
+      if (this.connecting && this.steps !== null) noteConnectPacket(this.steps, packet, Date.now() - this.stepsFrom);
+    });
     this.sweepTimer = setInterval(() => {
       this.sweepConnections().catch((error: Error) => this.onFatal(error));
     }, SWEEP_INTERVAL_MS);
@@ -579,9 +589,12 @@ export class MegaAdapter implements CameraAdapter {
 
     const startedAt = Date.now();
     try {
-      await this.client.connectStation(cameraKey, signal);
+      await this.connect(cameraKey, coldConnection, signal);
     } catch (error) {
-      throw await this.failureFrom(error, "connect", signal);
+      const failure = await this.failureFrom(error, "connect", signal);
+      // Only a connect this try started has steps of its own to tell.
+      if (!coldConnection || failure.reason !== "camera_unreachable" || this.steps === null) throw failure;
+      throw new CaptureFailure(failure.reason, failure.phase, `${failure.message} ${describeUnfinishedConnect(this.steps)}`, { cause: failure.cause });
     }
     const connectMs = Date.now() - startedAt;
     // No frame with tracking on that this adapter turned on. A retry whose reset failed or had no time follows a frame whose
@@ -652,6 +665,7 @@ export class MegaAdapter implements CameraAdapter {
   async teardown(cameraKey: string, timeoutMs: number): Promise<CleanupResult> {
     const startedAt = Date.now();
     const problems: string[] = [];
+    this.steps = null;
     const afterFrame = this.stream !== undefined;
     this.stream?.stop();
     this.stream = undefined;
@@ -703,7 +717,8 @@ export class MegaAdapter implements CameraAdapter {
       if (positions === undefined || list === undefined) throw new CaptureFailure("camera_unreachable", "position", "The SDK offers no saved positions for this camera.");
       const expired = new Promise<never>((_resolve, reject) => {
         deadline = setTimeout(() => {
-          const failure = new CaptureFailure("camera_unreachable", "position", `The camera didn't finish with its saved positions within ${timeoutMs / 1000} seconds${timeline(steps, Date.now())}. ${advice}`);
+          const connect = this.connecting && this.steps !== null ? ` ${describeUnfinishedConnect(this.steps)}` : "";
+          const failure = new CaptureFailure("camera_unreachable", "position", `The camera didn't finish with its saved positions within ${timeoutMs / 1000} seconds${timeline(steps, Date.now())}.${connect} ${advice}`);
           expiry.abort(failure);
           reject(failure);
         }, timeoutMs);
@@ -773,7 +788,7 @@ export class MegaAdapter implements CameraAdapter {
       async (positions, list, step, signal) => {
         // On its own, though the first command would connect anyway, so a timeout can tell a slow connection from a silent camera.
         step("connecting");
-        await this.client.connectStation(cameraKey, signal);
+        await this.connect(cameraKey, this.client.getP2pSessions().size === 0, signal);
         // First, so a frame taken without its position still can't be taken mid-chase.
         step("turning tracking off");
         this.tracking = "turning-off";
@@ -857,12 +872,31 @@ export class MegaAdapter implements CameraAdapter {
     );
   }
 
+  /** Connects, recording how far a new connection gets. One already open keeps the steps of the connect that opened it. */
+  private async connect(cameraKey: string, fresh: boolean, signal: AbortSignal): Promise<void> {
+    if (fresh) {
+      this.steps = blankConnectSteps();
+      this.stepsFrom = Date.now();
+      this.connecting = true;
+    }
+    try {
+      await this.client.connectStation(cameraKey, signal);
+    } finally {
+      this.connecting = false;
+    }
+  }
+
+  connectSteps(): ConnectSteps | null {
+    return this.steps === null ? null : { ...this.steps };
+  }
+
   unexpectedConnectionCount(): number {
     return this.unexpectedConnections;
   }
 
   async shutdown(): Promise<void> {
     clearInterval(this.sweepTimer);
+    this.stopListening();
     await this.closeClient(this.client);
   }
 }

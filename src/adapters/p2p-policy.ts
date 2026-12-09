@@ -78,7 +78,7 @@ interface SessionInternals {
 const WRAPPED_METHODS = ["startPunchProbes", "beginCheckCam", "sendLookups", "countAckedRound", "sendRelay", "startLiveMedia", "send", "onMessage"] as const;
 
 let policy = SDK_POLICY;
-let packetListener: ((event: PacketEvent) => void) | null = null;
+const packetListeners = new Set<(event: PacketEvent) => void>();
 let installed = false;
 
 function restartRelayHandshake(relay: RelayHandshake): void {
@@ -138,11 +138,17 @@ function install(): void {
     startLiveMedia.call(this, channel, accountId, homeBaseAttached, options);
   };
   session.send = function (this: SessionInternals, address, type, payload, socket, done): void {
-    packetListener?.({ direction: "out", host: address.host, port: address.port, type: type.toString("hex"), payload: payload ?? Buffer.alloc(0), did: this.cfg.p2pDid });
+    if (packetListeners.size > 0) {
+      const event: PacketEvent = { direction: "out", host: address.host, port: address.port, type: type.toString("hex"), payload: payload ?? Buffer.alloc(0), did: this.cfg.p2pDid };
+      for (const listener of packetListeners) listener(event);
+    }
     send.call(this, address, type, payload, socket, done);
   };
   session.onMessage = function (this: SessionInternals, message, remote, socket): void {
-    packetListener?.({ direction: "in", host: remote.address, port: remote.port, type: message.subarray(0, 2).toString("hex"), payload: message.subarray(4), did: this.cfg.p2pDid });
+    if (packetListeners.size > 0) {
+      const event: PacketEvent = { direction: "in", host: remote.address, port: remote.port, type: message.subarray(0, 2).toString("hex"), payload: message.subarray(4), did: this.cfg.p2pDid };
+      for (const listener of packetListeners) listener(event);
+    }
     onMessage.call(this, message, remote, socket);
   };
   installed = true;
@@ -153,7 +159,11 @@ export function setConnectPolicy(next: ConnectPolicy): void {
   policy = next;
 }
 
-export function setPacketListener(listener: ((event: PacketEvent) => void) | null): void {
+/** Hands every packet the SDK sends or receives to `listener`, until the returned function removes it. */
+export function addPacketListener(listener: (event: PacketEvent) => void): () => void {
   install();
-  packetListener = listener;
+  packetListeners.add(listener);
+  return () => {
+    packetListeners.delete(listener);
+  };
 }

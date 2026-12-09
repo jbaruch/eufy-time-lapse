@@ -23,6 +23,7 @@ function captured(overrides: Partial<ProbeAttempt> = {}): ProbeAttempt {
     cleanup: { status: "ok", detail: null },
     connect_retries: 0,
     connection_path: "relay",
+    connect_steps: { lookups: 3, servers_answered_ms: 900, camera_found_ms: 2100, relay_ready_ms: 4200 },
     stream_stop: "target_reached",
     audio_error: null,
     frame: { file: "frame.jpg", width: 1920, height: 1080, bytes: 500, sha256: "abc" },

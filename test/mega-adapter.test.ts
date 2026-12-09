@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { EufyMega, FileSessionStore, LoginStatus, MegaApiError, SessionExpiredError, StationUnreachableError } from "@mega-yfue/eufy-sdk";
+import { EufyMega, FileSessionStore, LoginStatus, MegaApiError, P2PSession, SessionExpiredError, StationUnreachableError } from "@mega-yfue/eufy-sdk";
 import { CaptureFailure } from "../src/adapters/adapter.ts";
 import type { AuthChallenge, AuthInput, CleanupResult } from "../src/adapters/adapter.ts";
 import { createMegaClient, isProgrammingError, isTrustedDevice, MegaAdapter } from "../src/adapters/mega.ts";
@@ -138,6 +138,32 @@ function abortedWith(cause: string): AbortSignal {
   const controller = new AbortController();
   controller.abort(cause);
   return controller.signal;
+}
+
+interface SessionPackets {
+  socket: unknown;
+  selfHost: string;
+  send(address: { host: string; port: number }, type: Buffer, payload: Buffer | undefined, socket: unknown, done: unknown): void;
+  onMessage(message: Buffer, remote: { address: string; port: number }, socket: unknown): void;
+}
+
+/** A real SDK session on a fake socket, so packets reach the adapter through the hook production reads them from. */
+function packetSource(): { lookup(): void; serverAnswer(): void; cameraAddress(): void; relayReady(): void } {
+  const session = new P2PSession({ stationSn: SERIAL, p2pDid: "ABCDEFG-000123-ABCDE", noBroadcast: true }) as unknown as SessionPackets;
+  session.selfHost = "192.0.2.50";
+  session.socket = { address: () => ({ port: 40000 }), send: (_packet: Buffer, _port: number, _host: string, done?: () => void) => done?.() };
+  const server = { host: "192.0.2.1", port: 32100 };
+  const receive = (type: number, payload: Buffer = Buffer.alloc(20)): void =>
+    session.onMessage(Buffer.concat([Buffer.from([0xf1, type, 0, payload.length]), payload]), { address: server.host, port: server.port }, session.socket);
+  const camera = Buffer.alloc(16);
+  camera.writeUInt16LE(40_001, 2);
+  camera.set([7, 100, 51, 198], 4);
+  return {
+    lookup: () => session.send(server, Buffer.from([0xf1, 0x26]), Buffer.alloc(0), session.socket, undefined),
+    serverAnswer: () => receive(0x21),
+    cameraAddress: () => receive(0x40, camera),
+    relayReady: () => receive(0x84),
+  };
 }
 
 describe("MegaAdapter authentication", () => {
@@ -562,18 +588,26 @@ describe("MegaAdapter saved positions", () => {
       await adapter.shutdown();
     });
 
-    it("tells a connection that never came up from a camera that didn't answer", async (t) => {
+    it("tells a connection that never came up from a camera that didn't answer, and says how far the connection got", async (t) => {
       t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
       const c = camera([0, 3]);
       const { adapter, client } = withPositions(c.positions);
+      const packets = packetSource();
       let connecting = false;
       client.connect = () => {
         connecting = true;
+        packets.lookup();
+        t.mock.timers.tick(1_000);
+        packets.serverAnswer();
         return new Promise(() => {});
       };
-      const reset = assert.rejects(adapter.prepareFrame(SERIAL, 3), { message: "The camera didn't finish with its saved positions within 45 seconds: connecting (45.0 s, unfinished). Trying again is safe, and the unfinished step says whether the connection or the camera was slow." });
+      const reset = assert.rejects(adapter.prepareFrame(SERIAL, 3), {
+        message:
+          "The camera didn't finish with its saved positions within 45 seconds: connecting (45.0 s, unfinished). Eufy's P2P servers answered from 1.0 s, but never had the camera's address, which they get only once the camera has woken and checked in. Trying again is safe, and the unfinished step says whether the connection or the camera was slow.",
+      });
       await untilTrue(() => connecting);
-      t.mock.timers.tick(45_000);
+      // The connect already took the first second.
+      t.mock.timers.tick(44_000);
       await reset;
       assert.deepEqual(c.calls, [], "nothing was asked of a camera it never reached");
       await adapter.shutdown();
@@ -1879,6 +1913,95 @@ describe("MegaAdapter, when frames arrive after the stream has stopped", () => {
     stream.emit("audio", { data: Buffer.from([1]) });
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(errors, []);
+    await adapter.shutdown();
+  });
+});
+
+describe("MegaAdapter connect steps", () => {
+  const STEPS_AT_WAKE = { lookups: 1, servers_answered_ms: 900, camera_found_ms: 38_500, relay_ready_ms: 40_600 };
+
+  /** Connects the way the camera does after a slow wake: answered at once, found at 38.5 s, relay ready at 40.6 s. */
+  function slowWake(client: FakeClient, tick: (ms: number) => void): void {
+    const packets = packetSource();
+    client.connect = async () => {
+      packets.lookup();
+      tick(900);
+      packets.serverAnswer();
+      tick(37_600);
+      packets.cameraAddress();
+      tick(2_100);
+      packets.relayReady();
+      client.sessions.set(SERIAL, {});
+    };
+  }
+
+  it("says where a connect that ran out of time stopped, and forgets it at teardown", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"] });
+    const { client, adapter } = setup();
+    const packets = packetSource();
+    const deadline = new AbortController();
+    client.connect = async () => {
+      packets.lookup();
+      t.mock.timers.tick(900);
+      packets.serverAnswer();
+      t.mock.timers.tick(44_100);
+      deadline.abort("deadline");
+      throw new Error("aborted");
+    };
+    await assert.rejects(adapter.openLiveSession(SERIAL, deadline.signal), (error: CaptureFailure) => {
+      assert.equal(error.reason, "camera_unreachable");
+      assert.equal(error.phase, "connect");
+      assert.equal(error.message, "No P2P connection to the camera before the attempt deadline. Eufy's P2P servers answered from 0.9 s, but never had the camera's address, which they get only once the camera has woken and checked in.");
+      return true;
+    });
+    assert.deepEqual(adapter.connectSteps(), { lookups: 1, servers_answered_ms: 900, camera_found_ms: null, relay_ready_ms: null });
+    await adapter.teardown(SERIAL, 1_000);
+    assert.equal(adapter.connectSteps(), null);
+    await adapter.shutdown();
+  });
+
+  it("keeps how long a connect that worked took to find the camera", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"] });
+    const { client, adapter } = setup();
+    slowWake(client, (ms) => t.mock.timers.tick(ms));
+    await adapter.openLiveSession(SERIAL, openSignal());
+    assert.deepEqual(adapter.connectSteps(), STEPS_AT_WAKE);
+    await adapter.shutdown();
+  });
+
+  it("gives a frame on the reset's connection the reset's steps, and counts nothing after the connect", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"] });
+    const client = new FakeClient();
+    const adapter = new MegaAdapter(client, () => {}, () => {}, undefined, undefined, { saveMs: 0, moveMs: 0, settingMs: 0, inPlaceMs: 50 });
+    const positions: MegaPositions = {
+      list: async () => [{ id: 3, raw: { enable: 1 } }],
+      save: async () => {},
+      preview: async () => {},
+      delete: async () => {},
+    };
+    client.device = fakeDevice({ ptz: () => ({ preset: () => positions }) });
+    slowWake(client, (ms) => t.mock.timers.tick(ms));
+    assert.equal(await adapter.prepareFrame(SERIAL, 3), "ready");
+    // Traffic on the open connection, like a frame's, says nothing more about how it was made.
+    packetSource().lookup();
+    await adapter.openLiveSession(SERIAL, openSignal());
+    assert.deepEqual(adapter.connectSteps(), STEPS_AT_WAKE);
+    await adapter.shutdown();
+  });
+
+  it("leaves a failure on a connection already open without steps it didn't take", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"] });
+    const { client, adapter } = setup();
+    slowWake(client, (ms) => t.mock.timers.tick(ms));
+    await adapter.openLiveSession(SERIAL, openSignal());
+    client.connect = async () => {
+      throw new StationUnreachableError("SN", 45000);
+    };
+    await assert.rejects(adapter.openLiveSession(SERIAL, openSignal()), (error: CaptureFailure) => {
+      assert.equal(error.reason, "camera_unreachable");
+      assert.doesNotMatch(error.message, /checked in|P2P servers/);
+      return true;
+    });
     await adapter.shutdown();
   });
 });

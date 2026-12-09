@@ -511,13 +511,29 @@ describe("State migrations", () => {
     const path = join(dir.path, "old.sqlite");
     new State(path).close();
     const raw = new DatabaseSync(path);
-    raw.exec("DROP TABLE framing_checks; ALTER TABLE alerts DROP COLUMN recovery_owed_since; PRAGMA user_version = 1");
+    raw.exec("ALTER TABLE attempts DROP COLUMN connect_steps; DROP TABLE framing_checks; ALTER TABLE alerts DROP COLUMN recovery_owed_since; PRAGMA user_version = 1");
     raw.prepare("INSERT INTO alerts (key, detail, active_since, last_sent_at) VALUES ('x', 'broken', 'then', 'then')").run();
     raw.close();
     const state = new State(path);
     assert.equal(state.getAlert("x")?.detail, "broken");
     assert.equal(state.getAlert("x")?.recovery_owed_since, null);
     assert.deepEqual(state.listAlerts().map((alert) => alert.key), ["x"]);
+    state.close();
+    await dir.remove();
+  });
+
+  it("keeps the attempts from before connect steps were kept, with none, and keeps them from then on", async () => {
+    const dir = await tempDir();
+    const path = join(dir.path, "old.sqlite");
+    new State(path).close();
+    const raw = new DatabaseSync(path);
+    raw.exec("ALTER TABLE attempts DROP COLUMN connect_steps; PRAGMA user_version = 4");
+    raw.prepare("INSERT INTO attempts (attempt_id, slot_id, started_at, status, reserved_ms, budget_day, budget_month) VALUES ('before', 'slot', '2026-12-08T16:40:01.000Z', 'failed', 45000, '2026-12-08', '2026-12')").run();
+    raw.close();
+    const state = new State(path);
+    const steps = JSON.stringify({ lookups: 45, servers_answered_ms: 1012, camera_found_ms: null, relay_ready_ms: null });
+    state.insertAttempt({ attempt_id: "after", slot_id: "slot", started_at: "2026-12-09T13:00:01.000Z", status: "failed", reason: "camera_unreachable", phase: "connect", connection_path: null, connect_ms: null, session_ms: 45000, reserved_ms: 45000, video_bytes: 0, audio_bytes: 0, cleanup_status: "ok", stream_stop: null, width: null, height: null, budget_day: "2026-12-09", budget_month: "2026-12", connect_steps: steps });
+    assert.deepEqual(state.attemptsSince("2000-01-01").map((attempt) => [attempt.attempt_id, attempt.connect_steps]), [["before", null], ["after", steps]]);
     state.close();
     await dir.remove();
   });
@@ -544,7 +560,7 @@ describe("State framing checks", () => {
     const path = join(dir.path, "old.sqlite");
     new State(path).close();
     const raw = new DatabaseSync(path);
-    raw.exec("DROP TABLE framing_checks; PRAGMA user_version = 2");
+    raw.exec("ALTER TABLE attempts DROP COLUMN connect_steps; DROP TABLE framing_checks; PRAGMA user_version = 2");
     raw.close();
     const state = new State(path);
     state.recordFramingCheck(check("a", "2026-11-03T15:00:00.000Z", "on_target"));

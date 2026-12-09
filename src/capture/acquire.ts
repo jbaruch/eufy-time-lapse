@@ -4,6 +4,7 @@ import { copyFile, mkdir, readFile, rename, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { CaptureFailure } from "../adapters/adapter.ts";
 import type { AbortCause, CameraAdapter, CleanupResult, ConnectionPath, FailurePhase, FailureReason, LiveSession, VideoCodecName } from "../adapters/adapter.ts";
+import type { ConnectSteps } from "../adapters/connect-steps.ts";
 import { extractKeyframes, identifyStream, probeImage } from "../media/ffmpeg.ts";
 import { readPendingCapture, writePendingCapture } from "./pending.ts";
 
@@ -70,6 +71,11 @@ export interface AttemptRecord {
   cleanup: CleanupResult;
   connect_retries: number | null;
   connection_path: ConnectionPath | null;
+  /**
+   * How far the connect behind this try's connection got: its own, or the reset's that it went on using. Says where a failed
+   * connect stopped, and how long the camera took to wake on one that worked. Null when the try never started a connect.
+   */
+  connect_steps: ConnectSteps | null;
   /** Why the stream stopped: what was wanted arrived, time ran out, or the camera ended it. */
   stream_stop: StreamStop | null;
   audio_error: string | null;
@@ -218,6 +224,7 @@ export async function acquireFrame(options: AcquireOptions): Promise<AttemptReco
   let stats: StreamStats | undefined;
   let failure: CaptureFailure | undefined;
   let cleanup: CleanupResult;
+  let connectSteps: ConnectSteps | null;
 
   try {
     session = await options.adapter.openLiveSession(options.cameraKey, controller.signal);
@@ -251,6 +258,8 @@ export async function acquireFrame(options: AcquireOptions): Promise<AttemptReco
   } finally {
     clearTimeout(deadline);
     options.signal?.removeEventListener("abort", onExternalAbort);
+    // Before the teardown, which forgets them.
+    connectSteps = options.adapter.connectSteps();
     cleanup = await boundedTeardown(options.adapter, options.cameraKey, options.cleanupTimeoutMs, options.onLateFailure ?? crash);
   }
   const releasedAt = now();
@@ -282,6 +291,7 @@ export async function acquireFrame(options: AcquireOptions): Promise<AttemptReco
     cleanup,
     connect_retries: session?.connectRetries ?? null,
     connection_path: session?.connectionPath ?? null,
+    connect_steps: connectSteps,
     stream_stop: stats?.stop ?? null,
     audio_error: stats?.audioError ?? null,
     frame: null,
@@ -340,6 +350,8 @@ export async function recoverAttempt(options: Pick<AcquireOptions, "outputDir" |
     cleanup: { status: "unknown_after_crash", detail: "the attempt ended before its teardown's outcome was recorded" },
     connect_retries: pending.connect_retries,
     connection_path: pending.connection_path,
+    // The pending record doesn't keep them. Only the live attempt knew.
+    connect_steps: null,
     stream_stop: pending.stream_stop,
     audio_error: null,
     frame: null,
