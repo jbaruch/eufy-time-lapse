@@ -28,8 +28,9 @@ const SYSTEM_CLOCK: WalSwitchClock = {
 };
 
 /**
- * Switches `db` to WAL. When several processes open a new file at once, SQLite can find it busy and say so at once,
- * without waiting out busy_timeout, so this tries again for a while. Any other error goes straight up.
+ * Switches `db` to WAL. Processes switching a new file at once each read it, then need it to themselves, and SQLite breaks
+ * that deadlock by answering one of them busy straight away instead of waiting out busy_timeout. Only that answer is tried
+ * again, for a while. Any other error goes straight up.
  */
 export function switchToWal(db: Pick<DatabaseSync, "exec">, path: string, clock: WalSwitchClock = SYSTEM_CLOCK): void {
   const giveUpAt = clock.now() + WAL_SWITCH_LIMIT_MS;
@@ -259,10 +260,6 @@ export class State {
     this.migrate();
   }
 
-  /**
-   * Processes switching a new file to WAL at once each read it, then need it to themselves, and SQLite breaks that deadlock by
-   * answering one of them busy straight away instead of waiting out busy_timeout. Only that answer is tried again, for a while.
-   */
   private schemaVersion(): number {
     return (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
   }
