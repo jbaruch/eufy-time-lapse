@@ -153,11 +153,15 @@ function packetSource(): { lookup(): void; serverAnswer(): void; cameraAddress()
   session.selfHost = "192.0.2.50";
   session.socket = { address: () => ({ port: 40000 }), send: (_packet: Buffer, _port: number, _host: string, done?: () => void) => done?.() };
   const server = { host: "192.0.2.1", port: 32100 };
-  const receive = (type: number): void => session.onMessage(Buffer.concat([Buffer.from([0xf1, type, 0, 20]), Buffer.alloc(20)]), { address: server.host, port: server.port }, session.socket);
+  const receive = (type: number, payload: Buffer = Buffer.alloc(20)): void =>
+    session.onMessage(Buffer.concat([Buffer.from([0xf1, type, 0, payload.length]), payload]), { address: server.host, port: server.port }, session.socket);
+  const camera = Buffer.alloc(16);
+  camera.writeUInt16LE(40_001, 2);
+  camera.set([7, 100, 51, 198], 4);
   return {
     lookup: () => session.send(server, Buffer.from([0xf1, 0x26]), Buffer.alloc(0), session.socket, undefined),
     serverAnswer: () => receive(0x21),
-    cameraAddress: () => receive(0x40),
+    cameraAddress: () => receive(0x40, camera),
     relayReady: () => receive(0x84),
   };
 }

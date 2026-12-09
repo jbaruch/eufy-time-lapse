@@ -260,11 +260,12 @@ the start of the connect. A frame taken on the connection the reset opened gets 
 | Step | Means | Never reached means |
 | --- | --- | --- |
 | `servers_answered_ms` | A Eufy P2P server answered a lookup | This host can't reach Eufy, so check its internet |
-| `camera_found_ms` | A server had the camera's address | The camera hadn't woken and checked in |
+| `camera_found_ms` | A server had the camera's address, not 0.0.0.0 | The camera hadn't woken and checked in |
 | `relay_ready_ms` | The relay had both ends | The relay handshake failed |
 
 `lookups` counts the lookups sent. A connect that runs out of time says the same in its message, in the log and in a
-failed reset's event, so a missed slot explains itself without a probe. On a good day `camera_found_ms` is about 10
+failed reset's event, so a missed slot explains itself without a probe. The message goes by the furthest step reached,
+since a lost packet can leave an earlier one blank. On a good day `camera_found_ms` is about 10
 seconds. On 2026-12-08 it went to 90 or more from 10:40, and the 45-second tries missed a third of the slots.
 
 ## Development

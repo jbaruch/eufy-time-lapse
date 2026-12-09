@@ -4,9 +4,19 @@ import { blankConnectSteps, describeUnfinishedConnect, noteConnectPacket } from 
 import type { ConnectSteps } from "../src/adapters/connect-steps.ts";
 import type { PacketEvent } from "../src/adapters/p2p-policy.ts";
 
-function packet(direction: "in" | "out", type: string): PacketEvent {
-  return { direction, type, payload: Buffer.alloc(0), host: "192.0.2.1", port: 32100, did: "ABCDEFG-000123-ABCDE" };
+function packet(direction: "in" | "out", type: string, payload: Buffer = Buffer.alloc(0)): PacketEvent {
+  return { direction, type, payload, host: "192.0.2.1", port: 32100, did: "ABCDEFG-000123-ABCDE" };
 }
+
+/** A camera-address payload naming `ip` the way the SDK reads it: port at byte 2, then the address's bytes in reverse. */
+function address(ip: [number, number, number, number]): Buffer {
+  const record = Buffer.alloc(16);
+  record.writeUInt16LE(40_001, 2);
+  record.set([...ip].reverse(), 4);
+  return record;
+}
+
+const CAMERA = address([198, 51, 100, 7]);
 
 describe("noteConnectPacket", () => {
   it("keeps the first time each step was reached, and counts every lookup", () => {
@@ -15,8 +25,8 @@ describe("noteConnectPacket", () => {
     noteConnectPacket(steps, packet("in", "f121"), 900);
     noteConnectPacket(steps, packet("out", "f126"), 1000);
     noteConnectPacket(steps, packet("in", "f121"), 1900);
-    noteConnectPacket(steps, packet("in", "f140"), 38_500);
-    noteConnectPacket(steps, packet("in", "f140"), 38_600);
+    noteConnectPacket(steps, packet("in", "f140", CAMERA), 38_500);
+    noteConnectPacket(steps, packet("in", "f140", CAMERA), 38_600);
     noteConnectPacket(steps, packet("in", "f184"), 40_600);
     assert.deepEqual(steps, { lookups: 2, servers_answered_ms: 900, camera_found_ms: 38_500, relay_ready_ms: 40_600 });
   });
@@ -25,9 +35,17 @@ describe("noteConnectPacket", () => {
     const steps = blankConnectSteps();
     noteConnectPacket(steps, packet("in", "f126"), 1);
     noteConnectPacket(steps, packet("out", "f121"), 2);
-    noteConnectPacket(steps, packet("out", "f140"), 3);
+    noteConnectPacket(steps, packet("out", "f140", CAMERA), 3);
     noteConnectPacket(steps, packet("in", "f1d0"), 4);
     assert.deepEqual(steps, blankConnectSteps());
+  });
+
+  it("doesn't take a camera address of 0.0.0.0 as the camera checking in, since the SDK drops it", () => {
+    const steps = blankConnectSteps();
+    noteConnectPacket(steps, packet("in", "f140", address([0, 0, 0, 0])), 5_000);
+    assert.equal(steps.camera_found_ms, null);
+    noteConnectPacket(steps, packet("in", "f140", CAMERA), 6_000);
+    assert.equal(steps.camera_found_ms, 6_000);
   });
 });
 
@@ -51,6 +69,11 @@ describe("describeUnfinishedConnect", () => {
 
   it("points at the relay when the camera checked in but the relay never got ready", () => {
     assert.equal(describeUnfinishedConnect(steps({ lookups: 40, servers_answered_ms: 1012, camera_found_ms: 38_511 })), "The camera checked in at 38.5 s, but the relay never got both ends in.");
+  });
+
+  it("goes by the furthest step when a lost packet left an earlier one blank", () => {
+    assert.equal(describeUnfinishedConnect(steps({ lookups: 40, camera_found_ms: 38_511 })), "The camera checked in at 38.5 s, but the relay never got both ends in.");
+    assert.equal(describeUnfinishedConnect(steps({ lookups: 40, servers_answered_ms: 1012, relay_ready_ms: 40_654 })), "The relay was ready at 40.7 s.");
   });
 
   it("gives both times when every step was reached", () => {
