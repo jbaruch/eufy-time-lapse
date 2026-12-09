@@ -206,7 +206,11 @@ would otherwise pull a whole 4K video down to 720p. `--include-degraded` puts th
 
 **Alerts** go to the service log, and to Telegram when `alerts.telegram` is set. Besides repeated misses, they cover
 first-try success falling below `first_try_warn_percent`, since retries get the frame but spend battery where no slot
-count would show it. An alert that can't be delivered, as is likely during an outage, is tried again at the next slot.
+count would show it. A third covers the camera not checking in for live connections: two of the last six slots whose
+connects reached Eufy's servers but never found the camera. It says when Eufy's cloud last heard from the camera, which
+tells a camera that's on but stuck (restart it from the eufy app) from one without power or signal, and it calls the
+problem over only after six clean slots, since frames slip through in between. An alert that can't be delivered, as is
+likely during an outage, is tried again at the next slot.
 
 This service never holds the bot token. The OneCLI gateway does, and swaps it in for the placeholder on the way to
 Telegram, so the setup is an identity on the gateway plus two files:
