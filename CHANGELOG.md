@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Each try now keeps how far its connect got: when Eufy's P2P servers first answered, when they had the camera's address, and when the relay was ready. A connect that runs out of time says which of those it never reached, in the log and in a failed reset's event, and every attempt row keeps the steps in `connect_steps`. On 2026-12-08 a third of the slots missed, and only a debug probe could show the camera was taking 90 seconds to wake. Now the missed slots say so themselves.
-- Alerts when the camera stops checking in for live connections: two of the last six slots whose connects reached Eufy's servers but never found the camera. On 2026-12-08 that would have fired at 10:50, ten minutes in, instead of the 11:52 "3 slots in a row", which then called a recovery at 11:56 that wasn't one. The alert says whether Eufy's cloud still hears from the camera, and holds until six slots in a row are clean.
+- Alerts when the camera stops checking in for live connections: two of the last six slots whose connects reached Eufy's servers but got no further. On 2026-12-08 that would have fired at 10:50, ten minutes in, instead of the 11:52 "3 slots in a row", which then called a recovery at 11:56 that wasn't one. The alert says whether Eufy's cloud still hears from the camera, and holds until six slots in a row are clean.
 
 ## 0.1.1 — 2026-11-22
 

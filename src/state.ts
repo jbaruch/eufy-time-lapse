@@ -531,11 +531,12 @@ export class State {
 
   /**
    * The newest scheduled slots that tried the camera, newest first, each with whether any of its tries heard from Eufy's P2P
-   * servers but never got the camera's address. A try without connect steps, as from before they were kept, counts as clean.
+   * servers and got no further: no camera address and no ready relay, since the relay can be ready without the address. A try
+   * without connect steps, as from before they were kept, counts as clean.
    */
   recentCameraStalls(limit: number): Array<{ slot_id: string; stalled: boolean }> {
     const rows = this.all<{ slot_id: string; stalled: number }>(
-      `SELECT a.slot_id, MAX(json_extract(a.connect_steps, '$.servers_answered_ms') IS NOT NULL AND json_extract(a.connect_steps, '$.camera_found_ms') IS NULL) AS stalled
+      `SELECT a.slot_id, MAX(json_extract(a.connect_steps, '$.servers_answered_ms') IS NOT NULL AND json_extract(a.connect_steps, '$.camera_found_ms') IS NULL AND json_extract(a.connect_steps, '$.relay_ready_ms') IS NULL) AS stalled
        FROM attempts a JOIN slots s ON s.slot_id = a.slot_id
        WHERE a.attempt_id NOT LIKE 'reservation-%' AND a.status != 'running'
        GROUP BY a.slot_id ORDER BY s.scheduled_at_utc DESC LIMIT ?`,

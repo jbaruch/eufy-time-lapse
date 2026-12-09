@@ -1666,7 +1666,7 @@ describe("CaptureService", () => {
       const problems = (h: Harness): string[] => h.notices.filter((notice) => notice.includes("isn't checking in") && !notice.includes("recovered"));
       const recoveries = (h: Harness): string[] => h.notices.filter((notice) => notice.includes("recovered: the camera isn't checking in"));
 
-      it("says so at the second such slot, with what it means and what fixed it", async () => {
+      it("says so at the second such slot, with what it means", async () => {
         const { h, stall } = await checkingIn();
         stall(true);
         await runAt(h, [0]);
@@ -1699,6 +1699,24 @@ describe("CaptureService", () => {
         stall(true);
         await runAt(h, [0, 5]);
         assert.match(problems(h)[0] ?? "", /Eufy's cloud last heard from it 65 minutes ago, so check its power and signal first\./);
+        h.state.close();
+      });
+
+      it("still says when Eufy's cloud last heard from it when the newest cloud read failed", async () => {
+        const { h, stall } = await checkingIn({ camera: reading(80, new Date(AT_0800 - 60 * MINUTE).toISOString()) });
+        stall(true);
+        await runAt(h, [0]);
+        h.adapter.setDiscoverFailure(() => new CaptureFailure("camera_unreachable", "discovery", "Eufy's cloud can't be reached"));
+        await runAt(h, [5]);
+        assert.match(problems(h)[0] ?? "", /Eufy's cloud last heard from it 65 minutes ago, so check its power and signal first\./);
+        h.state.close();
+      });
+
+      it("leaves out connects whose relay got ready, even when the camera's address never came", async () => {
+        const { h, stall } = await checkingIn({ steps: { lookups: 30, servers_answered_ms: 1012, camera_found_ms: null, relay_ready_ms: 26_400 } });
+        stall(true);
+        await runAt(h, [0, 5, 10]);
+        assert.deepEqual(problems(h), []);
         h.state.close();
       });
 

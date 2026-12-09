@@ -1220,7 +1220,8 @@ export class CaptureService {
     }
     // Between the two, an alert already raised stays, and none is started.
     if (stalled < CHECK_IN_ALERT_SLOTS) return;
-    const observedAt = this.state.latestBattery()?.observed_at ?? null;
+    // A failed cloud read leaves the newest row without a time, and the last one with a time still says when it was heard.
+    const observedAt = this.state.latestBattery()?.observed_at ?? this.state.lastKnownBattery()?.observed_at ?? null;
     let heard = "";
     if (observedAt !== null) {
       const minutes = Math.max(0, Math.round((this.now().getTime() - Date.parse(observedAt)) / 60_000));
