@@ -15,8 +15,10 @@ export interface ConnectSteps {
   relay_ready_ms: number | null;
 }
 
-const LOOKUPS: ReadonlySet<string> = new Set(["f120", "f126"]);
-const SERVER_ANSWER = "f121";
+/** f16a is the relay-only lookup, which the SDK sends in place of f126 when it can't tell this host's own address. */
+const LOOKUPS: ReadonlySet<string> = new Set(["f120", "f126", "f16a"]);
+/** f169 answers f16a with a relay list. */
+const SERVER_ANSWERS: ReadonlySet<string> = new Set(["f121", "f169"]);
 const CAMERA_ADDRESS = "f140";
 const RELAY_READY = "f184";
 const NO_ADDRESS = Buffer.alloc(4);
@@ -31,7 +33,7 @@ export function noteConnectPacket(steps: ConnectSteps, packet: PacketEvent, t: n
     if (LOOKUPS.has(packet.type)) steps.lookups += 1;
     return;
   }
-  if (packet.type === SERVER_ANSWER) steps.servers_answered_ms ??= t;
+  if (SERVER_ANSWERS.has(packet.type)) steps.servers_answered_ms ??= t;
   if (packet.type === CAMERA_ADDRESS && !namesNoAddress(packet.payload)) steps.camera_found_ms ??= t;
   if (packet.type === RELAY_READY) steps.relay_ready_ms ??= t;
 }

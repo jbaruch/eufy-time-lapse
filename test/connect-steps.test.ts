@@ -40,6 +40,14 @@ describe("noteConnectPacket", () => {
     assert.deepEqual(steps, blankConnectSteps());
   });
 
+  it("counts the relay-only lookup and its answer, which the SDK uses when it can't tell this host's address", () => {
+    const steps = blankConnectSteps();
+    noteConnectPacket(steps, packet("out", "f16a"), 0);
+    noteConnectPacket(steps, packet("out", "f16a"), 1000);
+    noteConnectPacket(steps, packet("in", "f169"), 1400);
+    assert.deepEqual(steps, { lookups: 2, servers_answered_ms: 1400, camera_found_ms: null, relay_ready_ms: null });
+  });
+
   it("doesn't take a camera address of 0.0.0.0 as the camera checking in, since the SDK drops it", () => {
     const steps = blankConnectSteps();
     noteConnectPacket(steps, packet("in", "f140", address([0, 0, 0, 0])), 5_000);
