@@ -1676,7 +1676,7 @@ describe("CaptureService", () => {
         stall(true);
         await runAt(h, [10]);
         assert.deepEqual(problems(h), [
-          "Time-lapse problem: the camera isn't checking in for live connections: in 2 of the last 3 slots that tried it, Eufy's P2P servers answered but never had its address, so its connects ran out of time. Eufy's cloud heard from it 10 minutes ago, so it's on and online, and only live connections fail. Restarting the camera from the eufy app fixed this on 2026-12-08.",
+          "Time-lapse problem: the camera isn't checking in for live connections: in 2 of the last 3 slots that tried it, Eufy's P2P servers answered but never had its address, so its connects ran out of time. Eufy's cloud heard from it 10 minutes ago, so it's on and online, and only live connections fail.",
         ]);
         h.state.close();
       });

@@ -1231,7 +1231,7 @@ export class CaptureService {
     }
     await this.alerts.raise(
       "camera_not_checking_in",
-      `the camera isn't checking in for live connections: in ${stalled} of the last ${recent.length} slots that tried it, Eufy's P2P servers answered but never had its address, so its connects ran out of time.${heard} Restarting the camera from the eufy app fixed this on 2026-12-08.`,
+      `the camera isn't checking in for live connections: in ${stalled} of the last ${recent.length} slots that tried it, Eufy's P2P servers answered but never had its address, so its connects ran out of time.${heard}`,
     );
   }
 
