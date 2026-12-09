@@ -2,6 +2,52 @@ import { DatabaseSync } from "node:sqlite";
 import type { SQLInputValue } from "node:sqlite";
 import type { PlannedSlot } from "./schedule.ts";
 
+/** How long opening keeps trying a switch to WAL that another process's switch got in the way of. */
+const WAL_SWITCH_LIMIT_MS = 5_000;
+const WAL_SWITCH_RETRY_MS = 25;
+/** SQLite's busy result, as node:sqlite reports it in an error's errcode. */
+const SQLITE_BUSY = 5;
+/** Something to wait on, for a pause in code that has to stay synchronous. */
+const PAUSE = new Int32Array(new SharedArrayBuffer(4));
+
+function isBusy(error: unknown): boolean {
+  return error instanceof Error && (error as { errcode?: unknown }).errcode === SQLITE_BUSY;
+}
+
+/** Time for {@link switchToWal}: the real one, or a test's, since SQLite's instant busy can't be made to happen on demand. */
+export interface WalSwitchClock {
+  now(): number;
+  pause(ms: number): void;
+}
+
+const SYSTEM_CLOCK: WalSwitchClock = {
+  now: () => Date.now(),
+  pause: (ms) => {
+    Atomics.wait(PAUSE, 0, 0, ms);
+  },
+};
+
+/**
+ * Switches `db` to WAL. Processes switching a new file at once each read it, then need it to themselves, and SQLite breaks
+ * that deadlock by answering one of them busy straight away instead of waiting out busy_timeout. Only that answer is tried
+ * again, for a while. Any other error goes straight up.
+ */
+export function switchToWal(db: Pick<DatabaseSync, "exec">, path: string, clock: WalSwitchClock = SYSTEM_CLOCK): void {
+  const giveUpAt = clock.now() + WAL_SWITCH_LIMIT_MS;
+  for (;;) {
+    try {
+      db.exec("PRAGMA journal_mode = WAL");
+      return;
+    } catch (error) {
+      if (!isBusy(error)) throw error;
+      if (clock.now() >= giveUpAt) {
+        throw new Error(`Another process kept the state database at ${path} busy for ${WAL_SWITCH_LIMIT_MS / 1000} seconds while this one opened it. Stop whatever else has it open, then try again.`, { cause: error });
+      }
+      clock.pause(WAL_SWITCH_RETRY_MS);
+    }
+  }
+}
+
 /**
  * The service's durable state. Owner and sole migrator: this module. The MIGRATIONS array is the schema of
  * record, and PRAGMA user_version is its version. Readers go through this class.
@@ -209,7 +255,8 @@ export class State {
     this.db = new DatabaseSync(path);
     this.now = now;
     // In this order: switching to WAL needs the file to itself, so it's the first thing that can find it busy.
-    this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA busy_timeout = 5000");
+    switchToWal(this.db, path);
     this.migrate();
   }
 

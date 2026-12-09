@@ -12,8 +12,8 @@ import { ConfigError, loadConfig } from "../src/config.ts";
 import { CameraLockHeldError, CameraLockLostError, withCameraLock } from "../src/lock.ts";
 import { runLogin } from "../src/login.ts";
 import { createRedactingLogger, Redactor } from "../src/logging.ts";
-import { State } from "../src/state.ts";
-import type { CaptureRow, FramingCheckRow, FramingCheckStatus } from "../src/state.ts";
+import { State, switchToWal } from "../src/state.ts";
+import type { CaptureRow, FramingCheckRow, FramingCheckStatus, WalSwitchClock } from "../src/state.ts";
 import { MockAdapter, tempDir } from "./helpers/fixtures.ts";
 
 describe("loadConfig", () => {
@@ -104,6 +104,74 @@ describe("opening the state database", () => {
     db.close();
     assert.equal(count, 1);
     assert.ok(version > 0);
+  });
+
+  describe("switching a new one to WAL", () => {
+    /** SQLite's own busy error, so these tests break if node:sqlite ever reports busy differently. */
+    function realBusyError(): Error {
+      const database = join(dir.path, "locked.sqlite");
+      const holder = new DatabaseSync(database);
+      const waiter = new DatabaseSync(database);
+      holder.exec("BEGIN EXCLUSIVE");
+      try {
+        waiter.exec("SELECT * FROM sqlite_master");
+      } catch (error) {
+        return error as Error;
+      } finally {
+        holder.exec("ROLLBACK");
+        holder.close();
+        waiter.close();
+      }
+      throw new Error("a second connection read a database another one held exclusively");
+    }
+
+    /** A database whose switches fail with each of `failures` in turn, then succeed. */
+    function database(failures: Error[]): { db: { exec(sql: string): void }; tries: () => number } {
+      let tries = 0;
+      return {
+        db: {
+          exec: () => {
+            const failure = failures[tries];
+            tries += 1;
+            if (failure !== undefined) throw failure;
+          },
+        },
+        tries: () => tries,
+      };
+    }
+
+    function testClock(): WalSwitchClock & { elapsed: () => number } {
+      let at = 0;
+      return { now: () => at, pause: (ms) => (at += ms), elapsed: () => at };
+    }
+
+    it("tries again while another opener has the file busy, and switches once it lets go", () => {
+      const busy = realBusyError();
+      const { db, tries } = database([busy, busy, busy]);
+      const clock = testClock();
+      switchToWal(db, "/data/state.sqlite", clock);
+      assert.equal(tries(), 4);
+      assert.equal(clock.elapsed(), 75);
+    });
+
+    it("gives up after five seconds of busy, with SQLite's error as the cause", () => {
+      const busy = realBusyError();
+      const { db } = database(Array.from({ length: 1000 }, () => busy));
+      const clock = testClock();
+      assert.throws(() => switchToWal(db, "/data/state.sqlite", clock), (error: Error) => {
+        assert.equal(error.message, "Another process kept the state database at /data/state.sqlite busy for 5 seconds while this one opened it. Stop whatever else has it open, then try again.");
+        assert.equal(error.cause, busy);
+        return true;
+      });
+      assert.equal(clock.elapsed(), 5_000);
+    });
+
+    it("passes any other error straight up, without trying again", () => {
+      const disk = Object.assign(new Error("disk I/O error"), { errcode: 10 });
+      const { db, tries } = database([disk]);
+      assert.throws(() => switchToWal(db, "/data/state.sqlite", testClock()), (error) => error === disk);
+      assert.equal(tries(), 1);
+    });
   });
 
   it("refuses a database from a newer build, and leaves it alone", () => {
