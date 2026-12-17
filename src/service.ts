@@ -177,6 +177,7 @@ export class CaptureService {
 
   /** Recovers from whatever a crash left: a slot marked running, or a published frame the database never heard about. */
   async reconcile(): Promise<void> {
+    this.settlePlannedThrough();
     await this.adoptPublishedFrames();
     await this.repairSlotLinks();
     await this.recoverInterruptedSlots();
@@ -435,15 +436,17 @@ export class CaptureService {
   }
 
   /**
-   * For a database from before planned_through. Every tick then planned today and tomorrow, so the day after anything was
-   * last recorded was reached, slots or not. The newest slot's day can be later still.
+   * Gives a database from before planned_through the flag, from what the old version left and before this start writes
+   * anything, since reconciling stamps interrupted slots with the present. Every old tick planned today and tomorrow, so
+   * the day after anything was last recorded was reached, slots or not. The newest slot's day can be later still.
    */
-  private plannedThroughBeforeTheFlag(): string | undefined {
+  private settlePlannedThrough(): void {
+    if (this.state.getFlag("planned_through") !== undefined) return;
     const recorded = this.state.lastRecordedAt();
     const afterRecorded = recorded === undefined ? undefined : addDays(localParts(new Date(recorded), this.zone).date, 1);
     const newest = this.state.newestSlotDate();
-    if (newest === undefined || afterRecorded === undefined) return newest ?? afterRecorded;
-    return newest > afterRecorded ? newest : afterRecorded;
+    const reached = newest === undefined || afterRecorded === undefined ? (newest ?? afterRecorded) : newest > afterRecorded ? newest : afterRecorded;
+    if (reached !== undefined) this.state.setFlag("planned_through", reached);
   }
 
   /** Runs what's due now, and answers how long to wait before looking again. */
@@ -457,8 +460,8 @@ export class CaptureService {
     if (this.state.getFlag("first_started_at") === undefined) this.state.setFlag("first_started_at", now.toISOString());
     const firstStartedAt = Date.parse(this.state.getFlag("first_started_at") as string);
     // The last day the plan reached. It's kept apart from the slots, since a schedule change can leave a day it reached with none.
-    const stored = this.state.getFlag("planned_through");
-    const plannedThrough = stored ?? this.plannedThroughBeforeTheFlag();
+    this.settlePlannedThrough();
+    const plannedThrough = this.state.getFlag("planned_through");
     // Downtime counts as missed, so every day since the plan last reached needs its slots, however long ago that was.
     const firstDate = plannedThrough !== undefined && plannedThrough < today ? plannedThrough : today;
     const tomorrow = addDays(today, 1);
@@ -469,7 +472,7 @@ export class CaptureService {
         const planned = planDay(date, scheduleConfigOf(this.config)).filter((slot) => slot.scheduledAt.getTime() >= firstStartedAt);
         this.state.materialize(planned, prefix, revision, { now, plannedThrough });
       }
-      if (stored !== reached) this.state.setFlag("planned_through", reached);
+      if (plannedThrough !== reached) this.state.setFlag("planned_through", reached);
     });
     if (this.lastPruneDate !== today) {
       await this.pruneDiagnostics();

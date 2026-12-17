@@ -2563,6 +2563,26 @@ describe("CaptureService", () => {
       state.close();
     });
 
+    it("on the first start after an upgrade, takes the plan's reach from before reconciling, so an outage still counts", async () => {
+      const h = await harness();
+      await runAt(h, [0]);
+      // The old version stopped mid-capture at 08:05 on Wednesday and stayed down until Sunday, with no planned_through.
+      const interrupted = `construction/site-overview/${new Date(AT_0800 + 5 * MINUTE).toISOString()}`;
+      h.state.setSlot(interrupted, "running");
+      h.state.setFlag("planned_through", null);
+      h.state.close();
+      h.clock.ms = AT_0800 + 4 * 1440 * MINUTE;
+      const { service, state } = h.restart();
+      await service.reconcile();
+      await service.tick(h.signal);
+      assert.equal(state.getSlot(interrupted)?.reason, "unknown_after_crash");
+      for (const day of ["2026-07-03", "2026-07-04"]) {
+        const slot = state.getSlot(`construction/site-overview/${day}T13:00:00.000Z`);
+        assert.deepEqual([slot?.state, slot?.reason], ["missed", "deadline_passed"], day);
+      }
+      state.close();
+    });
+
     it("keeps the old plan whole when replanning stops partway", async () => {
       const h = await harness();
       await runAt(h, [0]);
