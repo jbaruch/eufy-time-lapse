@@ -220,7 +220,7 @@ export interface BatteryRow {
   telemetry_json: string;
 }
 
-export type FlagName = "operator_paused" | "battery_paused" | "battery_override" | "auth_required" | "first_started_at" | "camera_read_failures" | "login_renewal_tried_at" | "framing_position_id" | "framing_position_saved_at" | "daily_report_date";
+export type FlagName = "operator_paused" | "battery_paused" | "battery_override" | "auth_required" | "first_started_at" | "camera_read_failures" | "login_renewal_tried_at" | "framing_position_id" | "framing_position_saved_at" | "daily_report_date" | "planned_through";
 
 export type FramingCheckStatus = "on_target" | "off_target" | "unsure";
 
@@ -313,21 +313,19 @@ export class State {
 
   /**
    * Adds plan entries that don't exist yet. A slot's id never changes, so rerunning this is harmless.
-   * A schedule change retires what the old plan left pending, so the service never acts on a slot the current plan lacks.
-   * It takes effect from `notBefore`, the oldest slot time that can still run. On a day that was already planned, the new
-   * plan's earlier times were never due under any plan, so they aren't added, and the old plan's earlier slots stay, to
-   * be marked missed. A day nobody planned yet, as after a long outage, gets every slot, since downtime counts as missed.
+   * A schedule change takes effect at `now`. It retires what the old plan left pending from then on, so the service never
+   * starts an old slot that wasn't due yet, and the old plan's slots due before then stay, to run or be marked missed. On a
+   * day the plan had already reached, up to `plannedThrough`, the new plan's earlier times were never due under any plan,
+   * so they aren't added. A day it never reached, as after a long outage, gets every slot, since downtime counts as missed.
    */
-  materialize(slots: readonly PlannedSlot[], slotIdPrefix: string, scheduleRevision: string, notBefore: Date): void {
-    const cutoff = notBefore.toISOString();
-    const alreadyPlanned = new Set([...new Set(slots.map((slot) => slot.localDate))].filter((date) => this.one("SELECT 1 FROM slots WHERE local_date = ? LIMIT 1", date) !== undefined));
-    this.db.prepare("DELETE FROM slots WHERE state = 'pending' AND schedule_revision != ? AND scheduled_at_utc >= ?").run(scheduleRevision, cutoff);
+  materialize(slots: readonly PlannedSlot[], slotIdPrefix: string, scheduleRevision: string, { now, plannedThrough }: { now: Date; plannedThrough: string | undefined }): void {
+    this.db.prepare("DELETE FROM slots WHERE state = 'pending' AND schedule_revision != ? AND scheduled_at_utc >= ?").run(scheduleRevision, now.toISOString());
     const insert = this.db.prepare(`
       INSERT OR IGNORE INTO slots (slot_id, scheduled_at_utc, local_date, local_time, local_minutes, schedule_revision, state, reason, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     const stamp = this.stamp();
     for (const slot of slots) {
-      if (alreadyPlanned.has(slot.localDate) && slot.scheduledAt.getTime() < notBefore.getTime()) continue;
+      if (plannedThrough !== undefined && slot.localDate <= plannedThrough && slot.scheduledAt.getTime() < now.getTime()) continue;
       // A skipped local time maps onto the instant of a real one, so it can't take that instant as its id.
       const id = slot.nonexistent ? `${slotIdPrefix}/nonexistent-${slot.localDate}T${slot.localTime}` : `${slotIdPrefix}/${slot.scheduledAt.toISOString()}`;
       insert.run(id, slot.scheduledAt.toISOString(), slot.localDate, slot.localTime, slot.localMinutes, scheduleRevision, slot.nonexistent ? "skipped_policy" : "pending", slot.nonexistent ? "dst_nonexistent" : null, stamp);
