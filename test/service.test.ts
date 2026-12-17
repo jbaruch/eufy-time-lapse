@@ -2528,6 +2528,56 @@ describe("CaptureService", () => {
       assert.deepEqual(state.slotCountsSince("2026-07-02T05:00:00Z", "2026-07-03T04:59:59Z").map((row) => [row.state, row.count]), [["pending", 12]], "tomorrow, 05:00 to 05:55");
       state.close();
     });
+
+    it("on the first run after an upgrade, counts the day after the last record as reached, though it had no slots", async () => {
+      // On Wednesday the old version planned Thursday, which had no slots then. Thursday is switched on at 10:00 Thursday.
+      const h = await harness({ config: serviceConfig({ schedule: { ...DEFAULT_SERVICE_CONFIG.schedule, days: ["mon", "tue", "wed", "fri", "sat", "sun"] } }) });
+      await runAt(h, [0]);
+      h.state.setFlag("planned_through", null);
+      h.state.close();
+      h.clock.ms = AT_0800 + (24 * 60 + 120) * MINUTE;
+      const { service, state } = h.restart(serviceConfig());
+      while ((await service.tick(h.signal)) === 0);
+      const thursday = state.slotCountsSince("2026-07-02T05:00:00Z", "2026-07-03T04:59:59Z");
+      assert.deepEqual(thursday.filter((row) => row.state === "missed"), [], JSON.stringify(thursday));
+      assert.equal(state.getFlag("planned_through"), "2026-07-03");
+      state.close();
+    });
+
+    it("writes down how far the plan reached on the first run after an upgrade, even when that's no further", async () => {
+      const h = await harness({ startMs: AT_0800 - 60 * MINUTE });
+      h.state.setFlag("first_started_at", "2026-07-01T05:00:00.000Z");
+      while ((await h.service.tick(h.signal)) === 0);
+      h.state.setFlag("planned_through", null);
+      h.state.close();
+      // Wednesdays only, 05:00 to 06:00: today's window is over and Thursday has none, so the change leaves no slots at all.
+      const wednesdaysEarly = serviceConfig({ schedule: { ...DEFAULT_SERVICE_CONFIG.schedule, days: ["wed"], window_start: "05:00", window_end_exclusive: "06:00" } });
+      const first = h.restart(wednesdaysEarly);
+      while ((await first.service.tick(h.signal)) === 0);
+      assert.equal(first.state.getFlag("planned_through"), "2026-07-02");
+      first.state.close();
+      h.clock.ms += MINUTE;
+      const { service, state } = h.restart(wednesdaysEarly);
+      while ((await service.tick(h.signal)) === 0);
+      assert.deepEqual(state.slotCountsSince("2026-07-01T00:00:00Z", "2026-07-03T04:59:59Z"), []);
+      state.close();
+    });
+
+    it("keeps the old plan whole when replanning stops partway", async () => {
+      const h = await harness();
+      await runAt(h, [0]);
+      h.state.close();
+      const { DatabaseSync } = await import("node:sqlite");
+      const raw = new DatabaseSync(join(h.dataDir, "state.sqlite"));
+      raw.exec(`CREATE TRIGGER stop_partway BEFORE INSERT ON slots WHEN NEW.schedule_revision = '${scheduleRevision(everyTwoMinutes())}' AND NEW.local_minutes = 490 BEGIN SELECT RAISE(ABORT, 'stopped partway'); END`);
+      raw.close();
+      h.clock.ms = AT_0800 + 6 * MINUTE;
+      const { service, state } = h.restart(everyTwoMinutes());
+      await assert.rejects(service.tick(h.signal), /stopped partway/);
+      const at = (minute: number) => state.getSlot(`construction/site-overview/${new Date(AT_0800 + minute * MINUTE).toISOString()}`);
+      assert.deepEqual([at(10)?.state, at(10)?.schedule_revision, at(8)], ["pending", scheduleRevision(serviceConfig()), undefined]);
+      state.close();
+    });
   });
 
   describe("crash recovery over the whole spool", () => {

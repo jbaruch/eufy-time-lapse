@@ -434,6 +434,18 @@ export class CaptureService {
     }
   }
 
+  /**
+   * For a database from before planned_through. Every tick then planned today and tomorrow, so the day after anything was
+   * last recorded was reached, slots or not. The newest slot's day can be later still.
+   */
+  private plannedThroughBeforeTheFlag(): string | undefined {
+    const recorded = this.state.lastRecordedAt();
+    const afterRecorded = recorded === undefined ? undefined : addDays(localParts(new Date(recorded), this.zone).date, 1);
+    const newest = this.state.newestSlotDate();
+    if (newest === undefined || afterRecorded === undefined) return newest ?? afterRecorded;
+    return newest > afterRecorded ? newest : afterRecorded;
+  }
+
   /** Runs what's due now, and answers how long to wait before looking again. */
   async tick(signal: AbortSignal): Promise<number> {
     if (this.backgroundFailure !== undefined) throw this.backgroundFailure;
@@ -445,15 +457,20 @@ export class CaptureService {
     if (this.state.getFlag("first_started_at") === undefined) this.state.setFlag("first_started_at", now.toISOString());
     const firstStartedAt = Date.parse(this.state.getFlag("first_started_at") as string);
     // The last day the plan reached. It's kept apart from the slots, since a schedule change can leave a day it reached with none.
-    const plannedThrough = this.state.getFlag("planned_through") ?? this.state.newestSlotDate();
+    const stored = this.state.getFlag("planned_through");
+    const plannedThrough = stored ?? this.plannedThroughBeforeTheFlag();
     // Downtime counts as missed, so every day since the plan last reached needs its slots, however long ago that was.
     const firstDate = plannedThrough !== undefined && plannedThrough < today ? plannedThrough : today;
     const tomorrow = addDays(today, 1);
-    for (let date = firstDate; date <= tomorrow; date = addDays(date, 1)) {
-      const planned = planDay(date, scheduleConfigOf(this.config)).filter((slot) => slot.scheduledAt.getTime() >= firstStartedAt);
-      this.state.materialize(planned, prefix, revision, { now, plannedThrough });
-    }
-    if (plannedThrough === undefined || plannedThrough < tomorrow) this.state.setFlag("planned_through", tomorrow);
+    const reached = plannedThrough !== undefined && plannedThrough > tomorrow ? plannedThrough : tomorrow;
+    // Retiring the old plan and adding the new one go together, so a stop between them can't lose a slot.
+    this.state.inTransaction(() => {
+      for (let date = firstDate; date <= tomorrow; date = addDays(date, 1)) {
+        const planned = planDay(date, scheduleConfigOf(this.config)).filter((slot) => slot.scheduledAt.getTime() >= firstStartedAt);
+        this.state.materialize(planned, prefix, revision, { now, plannedThrough });
+      }
+      if (stored !== reached) this.state.setFlag("planned_through", reached);
+    });
     if (this.lastPruneDate !== today) {
       await this.pruneDiagnostics();
       this.lastPruneDate = today;

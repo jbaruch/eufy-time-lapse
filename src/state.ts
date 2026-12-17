@@ -396,6 +396,11 @@ export class State {
     return this.one<{ newest: string | null }>("SELECT MAX(local_date) AS newest FROM slots")?.newest ?? undefined;
   }
 
+  /** The newest time a slot or a battery reading was written, which only a running service does. */
+  lastRecordedAt(): string | undefined {
+    return this.one<{ at: string | null }>("SELECT MAX(at) AS at FROM (SELECT MAX(updated_at) AS at FROM slots UNION ALL SELECT MAX(read_at) FROM battery_readings)")?.at ?? undefined;
+  }
+
   /** Frames whose slot has no row at all. */
   capturesMissingSlots(): CaptureRow[] {
     return this.all<CaptureRow>("SELECT c.* FROM captures c LEFT JOIN slots s ON s.slot_id = c.slot_id WHERE c.slot_id IS NOT NULL AND s.slot_id IS NULL");
