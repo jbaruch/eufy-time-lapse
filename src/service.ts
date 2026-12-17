@@ -177,6 +177,7 @@ export class CaptureService {
 
   /** Recovers from whatever a crash left: a slot marked running, or a published frame the database never heard about. */
   async reconcile(): Promise<void> {
+    this.settlePlannedThrough();
     await this.adoptPublishedFrames();
     await this.repairSlotLinks();
     await this.recoverInterruptedSlots();
@@ -434,6 +435,21 @@ export class CaptureService {
     }
   }
 
+  /**
+   * Gives a database from before planned_through the flag, from what the old version left. Every old tick planned today
+   * and tomorrow, so the day after its last battery reading was reached, slots or not. Only a tick reads the battery, while
+   * a slot's own time can come from a start that reconciled it and stopped before planning anything. The newest slot's day
+   * can be later still.
+   */
+  private settlePlannedThrough(): void {
+    if (this.state.getFlag("planned_through") !== undefined) return;
+    const readAt = this.state.latestBattery()?.read_at;
+    const afterReading = readAt === undefined ? undefined : addDays(localParts(new Date(readAt), this.zone).date, 1);
+    const newest = this.state.newestSlotDate();
+    const reached = newest === undefined || afterReading === undefined ? (newest ?? afterReading) : newest > afterReading ? newest : afterReading;
+    if (reached !== undefined) this.state.setFlag("planned_through", reached);
+  }
+
   /** Runs what's due now, and answers how long to wait before looking again. */
   async tick(signal: AbortSignal): Promise<number> {
     if (this.backgroundFailure !== undefined) throw this.backgroundFailure;
@@ -444,13 +460,21 @@ export class CaptureService {
     // Time before the first start was never the service's to capture. Downtime after it does count as missed.
     if (this.state.getFlag("first_started_at") === undefined) this.state.setFlag("first_started_at", now.toISOString());
     const firstStartedAt = Date.parse(this.state.getFlag("first_started_at") as string);
+    // The last day the plan reached. It's kept apart from the slots, since a schedule change can leave a day it reached with none.
+    this.settlePlannedThrough();
+    const plannedThrough = this.state.getFlag("planned_through");
     // Downtime counts as missed, so every day since the plan last reached needs its slots, however long ago that was.
-    const newest = this.state.newestSlotDate();
-    const firstDate = newest !== undefined && newest < today ? newest : today;
-    for (let date = firstDate; date <= addDays(today, 1); date = addDays(date, 1)) {
-      const planned = planDay(date, scheduleConfigOf(this.config)).filter((slot) => slot.scheduledAt.getTime() >= firstStartedAt);
-      this.state.materialize(planned, prefix, revision);
-    }
+    const firstDate = plannedThrough !== undefined && plannedThrough < today ? plannedThrough : today;
+    const tomorrow = addDays(today, 1);
+    const reached = plannedThrough !== undefined && plannedThrough > tomorrow ? plannedThrough : tomorrow;
+    // Retiring the old plan and adding the new one go together, so a stop between them can't lose a slot.
+    this.state.inTransaction(() => {
+      for (let date = firstDate; date <= tomorrow; date = addDays(date, 1)) {
+        const planned = planDay(date, scheduleConfigOf(this.config)).filter((slot) => slot.scheduledAt.getTime() >= firstStartedAt);
+        this.state.materialize(planned, prefix, revision, { now, plannedThrough });
+      }
+      if (plannedThrough !== reached) this.state.setFlag("planned_through", reached);
+    });
     if (this.lastPruneDate !== today) {
       await this.pruneDiagnostics();
       this.lastPruneDate = today;

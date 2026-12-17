@@ -70,7 +70,7 @@ describe("CaptureService", () => {
     clock: { ms: number };
     disk: { mb: number };
     signal: AbortSignal;
-    restart: () => { service: CaptureService; state: State };
+    restart: (config?: ServiceConfig) => { service: CaptureService; state: State };
   }
 
   async function harness(options: { compareFrames?: (reference: string, frame: string) => Promise<FrameComparison>; onStuck?: (error: Error) => void; sleep?: () => Promise<void>; open?: (signal: AbortSignal) => Promise<LiveSession>; teardown?: MockBehavior["teardown"]; authFailure?: MockBehavior["authFailure"]; shutdownFailure?: MockBehavior["shutdownFailure"]; connectSteps?: MockBehavior["connectSteps"]; camera?: CameraInfo; auth?: AuthState[]; config?: ServiceConfig; startMs?: number } = {}): Promise<Harness> {
@@ -84,9 +84,9 @@ describe("CaptureService", () => {
     const delivery: { ok: boolean; hang?: Promise<void> } = { ok: true };
     const adapter = new MockAdapter({ open: options.open ?? fresh, camera: options.camera ?? reading(80), ...(options.teardown ? { teardown: options.teardown } : {}), ...(options.authFailure ? { authFailure: options.authFailure } : {}), ...(options.shutdownFailure ? { shutdownFailure: options.shutdownFailure } : {}), ...(options.connectSteps ? { connectSteps: options.connectSteps } : {}), ...(options.auth ? { auth: options.auth } : {}) });
     const created = { count: 0 };
-    const build = (state: State): CaptureService =>
+    const build = (state: State, config: ServiceConfig = options.config ?? serviceConfig()): CaptureService =>
       new CaptureService({
-        config: options.config ?? serviceConfig(),
+        config,
         state,
         createAdapter: () => {
           created.count += 1;
@@ -121,9 +121,9 @@ describe("CaptureService", () => {
       clock,
       disk,
       signal: new AbortController().signal,
-      restart: () => {
+      restart: (config?: ServiceConfig) => {
         const reopened = new State(join(dataDir, "state.sqlite"), now);
-        return { service: build(reopened), state: reopened };
+        return { service: build(reopened, config), state: reopened };
       },
     };
   }
@@ -2334,7 +2334,7 @@ describe("CaptureService", () => {
 
     it("closes a reservation with no tries to show for it, and keeps it charged", async () => {
       const h = await harness();
-      h.state.materialize([{ scheduledAt: new Date(AT_0800), localDate: "2026-07-01", localTime: "08:00", localMinutes: 480, nonexistent: false }], "construction/site-overview", "revision");
+      h.state.materialize([{ scheduledAt: new Date(AT_0800), localDate: "2026-07-01", localTime: "08:00", localMinutes: 480, nonexistent: false }], "construction/site-overview", "revision", { now: new Date(AT_0800), plannedThrough: undefined });
       h.state.setSlot(SLOT_0800, "running", { everyMinutes: 5 });
       const reservation = { attempt_id: "reservation-x", slot_id: SLOT_0800, started_at: new Date(AT_0800).toISOString(), status: "running", reason: null, phase: null, connection_path: null, connect_ms: null, session_ms: null, reserved_ms: 120_000, video_bytes: 0, audio_bytes: 0, cleanup_status: null, stream_stop: null, width: null, height: null, budget_day: "2026-07-01", budget_month: "2026-07", connect_steps: null };
       h.state.insertAttempt(reservation);
@@ -2359,7 +2359,7 @@ describe("CaptureService", () => {
 
     it("leaves a slot alone when nothing arrived before the crash", async () => {
       const h = await harness();
-      h.state.materialize([{ scheduledAt: new Date(AT_0800), localDate: "2026-07-01", localTime: "08:00", localMinutes: 480, nonexistent: false }], "construction/site-overview", "revision");
+      h.state.materialize([{ scheduledAt: new Date(AT_0800), localDate: "2026-07-01", localTime: "08:00", localMinutes: 480, nonexistent: false }], "construction/site-overview", "revision", { now: new Date(AT_0800), plannedThrough: undefined });
       h.state.setSlot(SLOT_0800, "running", { everyMinutes: 5 });
       await h.service.reconcile();
       assert.deepEqual([h.state.getSlot(SLOT_0800)?.state, h.state.getSlot(SLOT_0800)?.reason], ["missed", "unknown_after_crash"]);
@@ -2442,16 +2442,183 @@ describe("CaptureService", () => {
   });
 
   describe("a schedule change", () => {
+    const planned = (minute: number) => ({ scheduledAt: new Date(AT_0800 + minute * MINUTE), localDate: "2026-07-01", localTime: `${String(8 + Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`, localMinutes: 480 + minute, nonexistent: false });
+    const slotAt = (minute: number) => `p/c/${planned(minute).scheduledAt.toISOString()}`;
+    const fresh = { now: new Date(AT_0800), plannedThrough: undefined };
+    const everyTwoMinutes = (schedule: Partial<ServiceConfig["schedule"]> = {}) => serviceConfig({ schedule: { ...DEFAULT_SERVICE_CONFIG.schedule, grid_minutes: 2, ...schedule }, cadence: { tiers: [{ battery_at_least: 0, every_minutes: 2 }], unknown_battery_every_minutes: 2 } });
+
     it("retires what the old plan left pending, and keeps what already happened", () => {
       const state = new State(join(root.path, "plan.sqlite"));
-      const planned = (minute: number) => ({ scheduledAt: new Date(AT_0800 + minute * MINUTE), localDate: "2026-07-01", localTime: `08:${String(minute).padStart(2, "0")}`, localMinutes: 480 + minute, nonexistent: false });
-      state.materialize([planned(0), planned(1), planned(2)], "p/c", "old");
-      const [done] = [`p/c/${planned(0).scheduledAt.toISOString()}`];
-      state.setSlot(done, "captured");
-      state.materialize([planned(0), planned(5)], "p/c", "new");
-      assert.equal(state.getSlot(`p/c/${planned(1).scheduledAt.toISOString()}`), undefined, "not in the new plan");
-      assert.equal(state.getSlot(done)?.state, "captured");
-      assert.equal(state.getSlot(`p/c/${planned(5).scheduledAt.toISOString()}`)?.state, "pending");
+      state.materialize([planned(0), planned(1), planned(2)], "p/c", "old", fresh);
+      state.setSlot(slotAt(0), "captured");
+      state.materialize([planned(0), planned(5)], "p/c", "new", { now: new Date(AT_0800), plannedThrough: "2026-07-01" });
+      assert.equal(state.getSlot(slotAt(1)), undefined, "not in the new plan");
+      assert.equal(state.getSlot(slotAt(0))?.state, "captured");
+      assert.equal(state.getSlot(slotAt(5))?.state, "pending");
+      state.close();
+    });
+
+    it("starts at the change on a day the plan already reached, and leaves the old plan's due slots to it", () => {
+      const state = new State(join(root.path, "plan-midday.sqlite"));
+      state.materialize([planned(0), planned(5), planned(10)], "p/c", "old", fresh);
+      state.setSlot(slotAt(0), "captured");
+      // 08:05 was due under the old plan. 08:02 and 08:04 never were due under any plan.
+      const now = new Date(AT_0800 + 6 * MINUTE);
+      state.materialize([0, 2, 4, 6, 8, 10, 12].map(planned), "p/c", "new", { now, plannedThrough: "2026-07-01" });
+      assert.deepEqual([state.getSlot(slotAt(2)), state.getSlot(slotAt(4))], [undefined, undefined]);
+      assert.equal(state.getSlot(slotAt(0))?.state, "captured");
+      assert.deepEqual([state.getSlot(slotAt(5))?.state, state.getSlot(slotAt(5))?.schedule_revision], ["pending", "old"]);
+      assert.deepEqual([6, 8, 10, 12].map((minute) => [state.getSlot(slotAt(minute))?.state, state.getSlot(slotAt(minute))?.schedule_revision]), [6, 8, 10, 12].map(() => ["pending", "new"]));
+      state.close();
+    });
+
+    it("plans every time on a day the plan never reached, so downtime still counts as missed", () => {
+      const state = new State(join(root.path, "plan-unplanned-day.sqlite"));
+      const now = new Date(AT_0800 + 6 * MINUTE);
+      state.materialize([0, 5, 10].map(planned), "p/c", "new", { now, plannedThrough: "2026-06-30" });
+      assert.equal(state.expirePending(now), 2);
+      assert.equal(state.getSlot(slotAt(10))?.state, "pending");
+      state.close();
+    });
+
+    it("switched in the evening, adds none of the day's earlier times as missed", async () => {
+      // A short day, so every slot the old plan had runs, as on 2026-12-16, when the switch marked 306 slots missed.
+      const h = await harness({ config: serviceConfig({ schedule: { ...DEFAULT_SERVICE_CONFIG.schedule, window_end_exclusive: "08:15" } }) });
+      await runAt(h, [0, 5, 10]);
+      h.state.close();
+      h.clock.ms = AT_0800 + 11 * 60 * MINUTE;
+      const { service, state } = h.restart(everyTwoMinutes({ window_start: "07:00" }));
+      while ((await service.tick(h.signal)) === 0);
+      const today = state.slotCountsSince("2026-07-01T00:00:00Z", "2026-07-02T04:59:59Z");
+      assert.deepEqual(today.filter((row) => row.state !== "captured"), [], JSON.stringify(today));
+      const tomorrow = state.slotCountsSince("2026-07-02T05:00:00Z", "2026-07-03T04:59:59Z");
+      assert.deepEqual(tomorrow.map((row) => [row.state, row.count]), [["pending", 330]], "07:00 to 17:58 every 2 minutes");
+      state.close();
+    });
+
+    it("switched just before a new slot's deadline, doesn't take that slot up and miss it", async () => {
+      const h = await harness();
+      await runAt(h, [0, 5]);
+      h.state.close();
+      // 08:02 would have 15 seconds of its deadline left: too little for a capture, which would then call it missed.
+      h.clock.ms = AT_0800 + 6.5 * MINUTE;
+      const { service, state } = h.restart(everyTwoMinutes());
+      while ((await service.tick(h.signal)) === 0);
+      const at = (minute: number) => state.getSlot(`construction/site-overview/${new Date(AT_0800 + minute * MINUTE).toISOString()}`);
+      assert.deepEqual([2, 4, 6].map((minute) => at(minute)), [undefined, undefined, undefined], "never due under any plan");
+      assert.deepEqual([at(0)?.state, at(5)?.state, at(8)?.state, at(10)?.schedule_revision], ["captured", "captured", "pending", scheduleRevision(everyTwoMinutes())]);
+      assert.deepEqual(state.slotCountsSince("2026-07-01T00:00:00Z", "2026-07-02T04:59:59Z").filter((row) => row.state === "missed"), []);
+      state.close();
+    });
+
+    it("keeps a day as planned when a change leaves it no slots, across a restart", async () => {
+      // Before 08:00, with the day planned from 08:00, the change moves the window to one that's already over.
+      const h = await harness({ startMs: AT_0800 - 60 * MINUTE });
+      h.state.setFlag("first_started_at", "2026-07-01T05:00:00.000Z");
+      while ((await h.service.tick(h.signal)) === 0);
+      h.state.close();
+      const elapsed = serviceConfig({ schedule: { ...DEFAULT_SERVICE_CONFIG.schedule, window_start: "05:00", window_end_exclusive: "06:00" } });
+      const first = h.restart(elapsed);
+      while ((await first.service.tick(h.signal)) === 0);
+      first.state.close();
+      h.clock.ms += MINUTE;
+      const { service, state } = h.restart(elapsed);
+      while ((await service.tick(h.signal)) === 0);
+      assert.deepEqual(state.slotCountsSince("2026-07-01T00:00:00Z", "2026-07-02T04:59:59Z"), []);
+      assert.deepEqual(state.slotCountsSince("2026-07-02T05:00:00Z", "2026-07-03T04:59:59Z").map((row) => [row.state, row.count]), [["pending", 12]], "tomorrow, 05:00 to 05:55");
+      state.close();
+    });
+
+    it("on the first run after an upgrade, counts the day after the last battery reading as reached, though it had no slots", async () => {
+      // On Wednesday the old version planned Thursday, which had no slots then. Thursday is switched on at 10:00 Thursday.
+      const h = await harness({ config: serviceConfig({ schedule: { ...DEFAULT_SERVICE_CONFIG.schedule, days: ["mon", "tue", "wed", "fri", "sat", "sun"] } }) });
+      await runAt(h, [0]);
+      h.state.setFlag("planned_through", null);
+      h.state.close();
+      h.clock.ms = AT_0800 + (24 * 60 + 120) * MINUTE;
+      const { service, state } = h.restart(serviceConfig());
+      while ((await service.tick(h.signal)) === 0);
+      const thursday = state.slotCountsSince("2026-07-02T05:00:00Z", "2026-07-03T04:59:59Z");
+      assert.deepEqual(thursday.filter((row) => row.state === "missed"), [], JSON.stringify(thursday));
+      assert.equal(state.getFlag("planned_through"), "2026-07-03");
+      state.close();
+    });
+
+    it("writes down how far the plan reached on the first run after an upgrade, even when that's no further", async () => {
+      const h = await harness({ startMs: AT_0800 - 60 * MINUTE });
+      h.state.setFlag("first_started_at", "2026-07-01T05:00:00.000Z");
+      while ((await h.service.tick(h.signal)) === 0);
+      h.state.setFlag("planned_through", null);
+      h.state.close();
+      // Wednesdays only, 05:00 to 06:00: today's window is over and Thursday has none, so the change leaves no slots at all.
+      const wednesdaysEarly = serviceConfig({ schedule: { ...DEFAULT_SERVICE_CONFIG.schedule, days: ["wed"], window_start: "05:00", window_end_exclusive: "06:00" } });
+      const first = h.restart(wednesdaysEarly);
+      while ((await first.service.tick(h.signal)) === 0);
+      assert.equal(first.state.getFlag("planned_through"), "2026-07-02");
+      first.state.close();
+      h.clock.ms += MINUTE;
+      const { service, state } = h.restart(wednesdaysEarly);
+      while ((await service.tick(h.signal)) === 0);
+      assert.deepEqual(state.slotCountsSince("2026-07-01T00:00:00Z", "2026-07-03T04:59:59Z"), []);
+      state.close();
+    });
+
+    describe("on the first start after an upgrade, an outage still counts", () => {
+      // The old version stopped mid-capture at 08:05 on Wednesday and stayed down until Sunday, with no planned_through.
+      const interrupted = `construction/site-overview/${new Date(AT_0800 + 5 * MINUTE).toISOString()}`;
+      const SUNDAY = AT_0800 + 4 * 1440 * MINUTE;
+      async function legacyCrash(): Promise<Harness> {
+        const h = await harness();
+        await runAt(h, [0]);
+        h.state.setSlot(interrupted, "running");
+        h.state.setFlag("planned_through", null);
+        h.state.close();
+        return h;
+      }
+      async function upgradeAndRun(h: Harness): Promise<State> {
+        const { service, state } = h.restart();
+        await service.reconcile();
+        await service.tick(h.signal);
+        for (const day of ["2026-07-03", "2026-07-04"]) {
+          const slot = state.getSlot(`construction/site-overview/${day}T13:00:00.000Z`);
+          assert.deepEqual([slot?.state, slot?.reason], ["missed", "deadline_passed"], day);
+        }
+        return state;
+      }
+
+      it("though reconciling stamps the interrupted slot with the present", async () => {
+        const h = await legacyCrash();
+        h.clock.ms = SUNDAY;
+        const state = await upgradeAndRun(h);
+        assert.equal(state.getSlot(interrupted)?.reason, "unknown_after_crash");
+        state.close();
+      });
+
+      it("though the old version reconciled on an earlier start and stopped before planning", async () => {
+        const h = await legacyCrash();
+        h.clock.ms = SUNDAY;
+        const old = h.restart();
+        old.state.setSlot(interrupted, "missed", { reason: "unknown_after_crash" });
+        old.state.close();
+        h.clock.ms = SUNDAY + MINUTE;
+        const state = await upgradeAndRun(h);
+        state.close();
+      });
+    });
+
+    it("keeps the old plan whole when replanning stops partway", async () => {
+      const h = await harness();
+      await runAt(h, [0]);
+      h.state.close();
+      const { DatabaseSync } = await import("node:sqlite");
+      const raw = new DatabaseSync(join(h.dataDir, "state.sqlite"));
+      raw.exec(`CREATE TRIGGER stop_partway BEFORE INSERT ON slots WHEN NEW.schedule_revision = '${scheduleRevision(everyTwoMinutes())}' AND NEW.local_minutes = 490 BEGIN SELECT RAISE(ABORT, 'stopped partway'); END`);
+      raw.close();
+      h.clock.ms = AT_0800 + 6 * MINUTE;
+      const { service, state } = h.restart(everyTwoMinutes());
+      await assert.rejects(service.tick(h.signal), /stopped partway/);
+      const at = (minute: number) => state.getSlot(`construction/site-overview/${new Date(AT_0800 + minute * MINUTE).toISOString()}`);
+      assert.deepEqual([at(10)?.state, at(10)?.schedule_revision, at(8)], ["pending", scheduleRevision(serviceConfig()), undefined]);
       state.close();
     });
   });
@@ -2554,7 +2721,7 @@ describe("CaptureService", () => {
 
     /** The slot a stored frame claims, as a row in the given state. */
     function storedSlot(h: { state: State }, state: SlotState, revision = STORED_REVISION): void {
-      h.state.materialize([{ scheduledAt: new Date(SCHEDULED_AT), localDate: "2026-05-01", localTime: "08:00", localMinutes: 480, nonexistent: false }], "construction/site-overview", revision);
+      h.state.materialize([{ scheduledAt: new Date(SCHEDULED_AT), localDate: "2026-05-01", localTime: "08:00", localMinutes: 480, nonexistent: false }], "construction/site-overview", revision, { now: new Date(SCHEDULED_AT), plannedThrough: undefined });
       h.state.setSlot(STORED_SLOT, state);
     }
 

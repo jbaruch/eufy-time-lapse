@@ -192,7 +192,8 @@ the service alerts and restarts itself.
 ### Configuration
 
 Settings live in `data/config.json`. Anything you leave out keeps its default, and a misspelled key is an
-error. [`config.example.json`](config.example.json) lists them all. Restart the service after a change.
+error. [`config.example.json`](config.example.json) lists them all. Restart the service after a change. A schedule change
+applies from then on: the new schedule's earlier times that day were never due, so they don't count as missed.
 
 **Cadence** comes from battery tiers. A slot exists every `grid_minutes`, and the battery decides which ones
 run. Skipped slots are recorded with the reason `battery_tier` and stay visible in `status`, so the capture
