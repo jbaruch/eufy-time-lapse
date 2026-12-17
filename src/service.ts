@@ -444,12 +444,14 @@ export class CaptureService {
     // Time before the first start was never the service's to capture. Downtime after it does count as missed.
     if (this.state.getFlag("first_started_at") === undefined) this.state.setFlag("first_started_at", now.toISOString());
     const firstStartedAt = Date.parse(this.state.getFlag("first_started_at") as string);
+    // The oldest slot time that can still run. A schedule change starts there, and anything older still pending was missed.
+    const lastUsefulStart = new Date(now.getTime() - this.config.capture.slot_deadline_seconds * 1000);
     // Downtime counts as missed, so every day since the plan last reached needs its slots, however long ago that was.
     const newest = this.state.newestSlotDate();
     const firstDate = newest !== undefined && newest < today ? newest : today;
     for (let date = firstDate; date <= addDays(today, 1); date = addDays(date, 1)) {
       const planned = planDay(date, scheduleConfigOf(this.config)).filter((slot) => slot.scheduledAt.getTime() >= firstStartedAt);
-      this.state.materialize(planned, prefix, revision);
+      this.state.materialize(planned, prefix, revision, lastUsefulStart);
     }
     if (this.lastPruneDate !== today) {
       await this.pruneDiagnostics();
@@ -457,8 +459,7 @@ export class CaptureService {
     }
 
     // Past slots stay missed. A burst of present-day frames must never stand in for them.
-    const lastUsefulStart = this.config.capture.slot_deadline_seconds * 1000;
-    const expired = this.state.expirePending(new Date(now.getTime() - lastUsefulStart));
+    const expired = this.state.expirePending(lastUsefulStart);
     if (expired > 0) {
       this.options.log(`${expired} slot(s) passed their deadline and were marked missed`);
       await this.syncFailureAlert();
