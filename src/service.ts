@@ -436,16 +436,17 @@ export class CaptureService {
   }
 
   /**
-   * Gives a database from before planned_through the flag, from what the old version left and before this start writes
-   * anything, since reconciling stamps interrupted slots with the present. Every old tick planned today and tomorrow, so
-   * the day after anything was last recorded was reached, slots or not. The newest slot's day can be later still.
+   * Gives a database from before planned_through the flag, from what the old version left. Every old tick planned today
+   * and tomorrow, so the day after its last battery reading was reached, slots or not. Only a tick reads the battery, while
+   * a slot's own time can come from a start that reconciled it and stopped before planning anything. The newest slot's day
+   * can be later still.
    */
   private settlePlannedThrough(): void {
     if (this.state.getFlag("planned_through") !== undefined) return;
-    const recorded = this.state.lastRecordedAt();
-    const afterRecorded = recorded === undefined ? undefined : addDays(localParts(new Date(recorded), this.zone).date, 1);
+    const readAt = this.state.latestBattery()?.read_at;
+    const afterReading = readAt === undefined ? undefined : addDays(localParts(new Date(readAt), this.zone).date, 1);
     const newest = this.state.newestSlotDate();
-    const reached = newest === undefined || afterRecorded === undefined ? (newest ?? afterRecorded) : newest > afterRecorded ? newest : afterRecorded;
+    const reached = newest === undefined || afterReading === undefined ? (newest ?? afterReading) : newest > afterReading ? newest : afterReading;
     if (reached !== undefined) this.state.setFlag("planned_through", reached);
   }
 

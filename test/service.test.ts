@@ -2529,7 +2529,7 @@ describe("CaptureService", () => {
       state.close();
     });
 
-    it("on the first run after an upgrade, counts the day after the last record as reached, though it had no slots", async () => {
+    it("on the first run after an upgrade, counts the day after the last battery reading as reached, though it had no slots", async () => {
       // On Wednesday the old version planned Thursday, which had no slots then. Thursday is switched on at 10:00 Thursday.
       const h = await harness({ config: serviceConfig({ schedule: { ...DEFAULT_SERVICE_CONFIG.schedule, days: ["mon", "tue", "wed", "fri", "sat", "sun"] } }) });
       await runAt(h, [0]);
@@ -2563,24 +2563,47 @@ describe("CaptureService", () => {
       state.close();
     });
 
-    it("on the first start after an upgrade, takes the plan's reach from before reconciling, so an outage still counts", async () => {
-      const h = await harness();
-      await runAt(h, [0]);
+    describe("on the first start after an upgrade, an outage still counts", () => {
       // The old version stopped mid-capture at 08:05 on Wednesday and stayed down until Sunday, with no planned_through.
       const interrupted = `construction/site-overview/${new Date(AT_0800 + 5 * MINUTE).toISOString()}`;
-      h.state.setSlot(interrupted, "running");
-      h.state.setFlag("planned_through", null);
-      h.state.close();
-      h.clock.ms = AT_0800 + 4 * 1440 * MINUTE;
-      const { service, state } = h.restart();
-      await service.reconcile();
-      await service.tick(h.signal);
-      assert.equal(state.getSlot(interrupted)?.reason, "unknown_after_crash");
-      for (const day of ["2026-07-03", "2026-07-04"]) {
-        const slot = state.getSlot(`construction/site-overview/${day}T13:00:00.000Z`);
-        assert.deepEqual([slot?.state, slot?.reason], ["missed", "deadline_passed"], day);
+      const SUNDAY = AT_0800 + 4 * 1440 * MINUTE;
+      async function legacyCrash(): Promise<Harness> {
+        const h = await harness();
+        await runAt(h, [0]);
+        h.state.setSlot(interrupted, "running");
+        h.state.setFlag("planned_through", null);
+        h.state.close();
+        return h;
       }
-      state.close();
+      async function upgradeAndRun(h: Harness): Promise<State> {
+        const { service, state } = h.restart();
+        await service.reconcile();
+        await service.tick(h.signal);
+        for (const day of ["2026-07-03", "2026-07-04"]) {
+          const slot = state.getSlot(`construction/site-overview/${day}T13:00:00.000Z`);
+          assert.deepEqual([slot?.state, slot?.reason], ["missed", "deadline_passed"], day);
+        }
+        return state;
+      }
+
+      it("though reconciling stamps the interrupted slot with the present", async () => {
+        const h = await legacyCrash();
+        h.clock.ms = SUNDAY;
+        const state = await upgradeAndRun(h);
+        assert.equal(state.getSlot(interrupted)?.reason, "unknown_after_crash");
+        state.close();
+      });
+
+      it("though the old version reconciled on an earlier start and stopped before planning", async () => {
+        const h = await legacyCrash();
+        h.clock.ms = SUNDAY;
+        const old = h.restart();
+        old.state.setSlot(interrupted, "missed", { reason: "unknown_after_crash" });
+        old.state.close();
+        h.clock.ms = SUNDAY + MINUTE;
+        const state = await upgradeAndRun(h);
+        state.close();
+      });
     });
 
     it("keeps the old plan whole when replanning stops partway", async () => {
